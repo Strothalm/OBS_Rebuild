@@ -30,7 +30,7 @@ Tastenkürzel: F9 Aufnahme, F10 Stream, Strg+1 bis 9 Szene wechseln.
 
 ## Starten
 
-`Klarsicht.exe` aus den [Releases](../../releases) herunterladen und starten, eine Installation ist nicht
+[`release/Klarsicht.exe`](release/Klarsicht.exe) herunterladen und starten, eine Installation ist nicht
 nötig. Für den Livestream muss `ffmpeg.exe` neben `Klarsicht.exe` liegen, oder du trägst den Pfad in den
 Einstellungen ein. Aufnahmen funktionieren auch ohne ffmpeg.
 
