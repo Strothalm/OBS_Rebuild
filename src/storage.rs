@@ -1,0 +1,37 @@
+//! Speichern und Laden von Projekt und Fenster-Layout als JSON.
+
+use crate::model::Project;
+use std::path::PathBuf;
+
+pub fn dir() -> PathBuf {
+    let d = dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("Klarsicht");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+pub fn load_project() -> Project {
+    std::fs::read_to_string(dir().join("projekt.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(Project::default_project)
+}
+
+pub fn save_project(p: &Project) {
+    write_atomic("projekt.json", &serde_json::to_string_pretty(p).unwrap_or_default());
+}
+
+pub fn load_layout<T: serde::de::DeserializeOwned>() -> Option<T> {
+    std::fs::read_to_string(dir().join("layout.json")).ok().and_then(|s| serde_json::from_str(&s).ok())
+}
+
+pub fn save_layout<T: serde::Serialize>(l: &T) {
+    write_atomic("layout.json", &serde_json::to_string(l).unwrap_or_default());
+}
+
+fn write_atomic(name: &str, content: &str) {
+    let d = dir();
+    let tmp = d.join(format!("{name}.tmp"));
+    if std::fs::write(&tmp, content).is_ok() {
+        let _ = std::fs::rename(&tmp, d.join(name));
+    }
+}

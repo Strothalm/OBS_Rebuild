@@ -1,0 +1,149 @@
+//! Zustand, den Oberfläche, Compositor, Audio und Ausgaben gemeinsam nutzen.
+
+use crate::model::Project;
+use parking_lot::{Mutex, RwLock};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+/// Ein Bild in RGBA (8 Bit, ungefiltertes Alpha).
+pub struct FrameBuf {
+    pub w: u32,
+    pub h: u32,
+    pub data: Vec<u8>,
+    pub seq: u64,
+    /// `true`, wenn das Bild transparente Bereiche haben kann (Bild, Text).
+    pub has_alpha: bool,
+}
+
+/// Ablage, in die eine laufende Quelle ihr neuestes Bild schreibt.
+#[derive(Default)]
+pub struct SourceSlot {
+    pub frame: Mutex<Option<FrameBuf>>,
+    pub status: Mutex<String>,
+}
+
+impl SourceSlot {
+    pub fn put(&self, w: u32, h: u32, data: Vec<u8>, has_alpha: bool) {
+        let mut f = self.frame.lock();
+        let seq = f.as_ref().map(|f| f.seq + 1).unwrap_or(1);
+        *f = Some(FrameBuf { w, h, data, seq, has_alpha });
+    }
+
+    /// Schreibt in den vorhandenen Puffer, wenn die Größe passt (keine neue Speicheranforderung).
+    pub fn put_with(&self, w: u32, h: u32, has_alpha: bool, fill: impl FnOnce(&mut Vec<u8>)) {
+        let mut f = self.frame.lock();
+        match f.as_mut() {
+            Some(fb) => {
+                fill(&mut fb.data);
+                fb.w = w;
+                fb.h = h;
+                fb.seq += 1;
+                fb.has_alpha = has_alpha;
+            }
+            None => {
+                let mut data = Vec::new();
+                fill(&mut data);
+                *f = Some(FrameBuf { w, h, data, seq: 1, has_alpha });
+            }
+        }
+    }
+
+    pub fn set_status(&self, s: impl Into<String>) {
+        *self.status.lock() = s.into();
+    }
+}
+
+#[derive(Default)]
+pub struct Preview {
+    pub w: u32,
+    pub h: u32,
+    pub data: Vec<u8>,
+    pub seq: u64,
+}
+
+#[derive(Default, Clone)]
+pub struct Stats {
+    pub fps: f32,
+    pub render_ms: f32,
+    pub dropped: u64,
+    pub rec_secs: f64,
+    pub stream_secs: f64,
+    pub stream_kbps: f32,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct Meter {
+    pub peak: [f32; 2],
+    pub rms: [f32; 2],
+    pub gain_reduction_db: f32,
+}
+
+#[derive(Default)]
+pub struct AudioView {
+    /// Pegel pro Spur, Schlüssel ist die Spur-ID.
+    pub meters: HashMap<u64, Meter>,
+    pub master: Meter,
+    /// Spektrum der ausgewählten Spur nach den Effekten, in dB.
+    pub spectrum: Vec<f32>,
+    pub spectrum_track: u64,
+    pub device_errors: HashMap<u64, String>,
+}
+
+pub struct Shared {
+    pub project: RwLock<Project>,
+    /// Wird bei jeder Änderung am Projekt erhöht.
+    pub rev: AtomicU64,
+    pub preview: Mutex<Preview>,
+    pub stats: Mutex<Stats>,
+    pub audio: Mutex<AudioView>,
+    pub slots: Mutex<HashMap<u64, Arc<SourceSlot>>>,
+    pub outputs: Mutex<crate::output::Outputs>,
+    pub repaint: Mutex<Option<egui::Context>>,
+    pub log: Mutex<Vec<String>>,
+}
+
+impl Shared {
+    pub fn new(project: Project) -> Arc<Self> {
+        Arc::new(Self {
+            project: RwLock::new(project),
+            rev: AtomicU64::new(1),
+            preview: Mutex::new(Preview::default()),
+            stats: Mutex::new(Stats::default()),
+            audio: Mutex::new(AudioView::default()),
+            slots: Mutex::new(HashMap::new()),
+            outputs: Mutex::new(crate::output::Outputs::default()),
+            repaint: Mutex::new(None),
+            log: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn touch(&self) {
+        self.rev.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn rev(&self) -> u64 {
+        self.rev.load(Ordering::Relaxed)
+    }
+
+    pub fn request_repaint(&self) {
+        if let Some(ctx) = self.repaint.lock().as_ref() {
+            ctx.request_repaint();
+        }
+    }
+
+    pub fn log(&self, msg: impl Into<String>) {
+        let msg = msg.into();
+        eprintln!("[klarsicht] {msg}");
+        let mut l = self.log.lock();
+        l.push(msg);
+        if l.len() > 200 {
+            l.remove(0);
+        }
+    }
+
+    /// Status einer Quelle (für die Anzeige in der Quellenliste).
+    pub fn slot_status(&self, item_id: u64) -> String {
+        self.slots.lock().get(&item_id).map(|s| s.status.lock().clone()).unwrap_or_default()
+    }
+}
