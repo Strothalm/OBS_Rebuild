@@ -3,7 +3,9 @@
 
 mod audio;
 mod compositor;
+mod exchange;
 mod model;
+mod net;
 mod output;
 mod shared;
 mod sources;
@@ -15,6 +17,7 @@ fn main() -> eframe::Result {
     let shared = shared::Shared::new(project);
     compositor::spawn(shared.clone());
     audio::spawn(shared.clone());
+    let net = net::spawn(shared.clone());
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -26,5 +29,5 @@ fn main() -> eframe::Result {
             .with_resizable(true),
         ..Default::default()
     };
-    eframe::run_native("Klarsicht", options, Box::new(move |cc| Ok(Box::new(ui::App::new(cc, shared)))))
+    eframe::run_native("Klarsicht", options, Box::new(move |cc| Ok(Box::new(ui::App::new(cc, shared, net)))))
 }

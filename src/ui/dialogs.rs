@@ -76,6 +76,8 @@ fn glass_window(title: &str) -> egui::Window<'_> {
 
 pub fn show(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
     add_dialog(ctx, s, st);
+    share_dialog(ctx, s, st);
+    offer_dialog(ctx, s, st);
     settings_dialog(ctx, s, st);
 }
 
@@ -234,6 +236,9 @@ fn settings_dialog(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
                 if ui.button("Kick").clicked() {
                     set.stream_server = "rtmps://fa723fc1b171.global-contribute.live-video.net/app".into();
                 }
+                if ui.button("Facebook").clicked() {
+                    set.stream_server = "rtmps://live-api-s.facebook.com:443/rtmp".into();
+                }
             });
             ui.end_row();
             ui.label("Server");
@@ -241,6 +246,14 @@ fn settings_dialog(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
             ui.end_row();
             ui.label("Streamschlüssel");
             ui.add(egui::TextEdit::singleline(&mut set.stream_key).password(true).desired_width(340.0));
+            ui.end_row();
+            ui.label("Weitere Ziele");
+            ui.add(
+                egui::TextEdit::multiline(&mut set.extra_streams)
+                    .hint_text("Eine Adresse pro Zeile, z. B.\nrtmp://server/app/schlüssel\nsrt://server:9000?streamid=…")
+                    .desired_rows(2)
+                    .desired_width(340.0),
+            );
             ui.end_row();
             ui.label("ffmpeg");
             ui.horizontal(|ui| {
@@ -254,7 +267,7 @@ fn settings_dialog(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
             ui.end_row();
         });
         ui.label(
-            RichText::new("Für den Stream braucht Klarsicht ffmpeg.exe (neben Klarsicht.exe oder Pfad oben). Aufnahmen gehen unter Windows auch ohne.")
+            RichText::new("Unterstützt: RTMP, RTMPS, SRT, RIST, UDP und WHIP (http/https, braucht ffmpeg 7.1 oder neuer). Mit weiteren Zielen streamst du gleichzeitig überall hin, kodiert wird nur einmal. Für den Stream braucht Klarsicht ffmpeg.exe (neben Klarsicht.exe oder Pfad oben). Aufnahmen gehen unter Windows auch ohne.")
                 .size(11.0)
                 .color(glass::dim()),
         );
@@ -312,5 +325,149 @@ fn settings_dialog(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
     }
     if close {
         st.settings = None;
+    }
+}
+
+// ---------------------------------------------------------------- Teilen, Export, Import
+
+pub struct ShareDialog {
+    scenes: Vec<(u64, String, bool)>,
+    with_tracks: bool,
+    pub to_peers: bool,
+}
+
+impl ShareDialog {
+    pub fn new(s: &Arc<Shared>) -> Self {
+        let p = s.project.read();
+        Self { scenes: p.scenes.iter().map(|sc| (sc.id, sc.name.clone(), true)).collect(), with_tracks: false, to_peers: false }
+    }
+}
+
+fn share_dialog(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
+    let Some(d) = st.share.as_mut() else { return };
+    let connected = st.net.view.lock().mode != crate::net::Mode::Off;
+    let mut close = false;
+    let mut action: Option<bool> = None; // true = an Geräte, false = als Datei
+    glass_window("Szenen teilen").show(ctx, |ui| {
+        ui.set_width(420.0);
+        ui.label(RichText::new("Wähle aus, was du weitergeben willst. Bilder werden mitgeschickt.").color(glass::dim()));
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.small_button("Alle").clicked() {
+                d.scenes.iter_mut().for_each(|x| x.2 = true);
+            }
+            if ui.small_button("Keine").clicked() {
+                d.scenes.iter_mut().for_each(|x| x.2 = false);
+            }
+        });
+        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+            for (_, name, on) in d.scenes.iter_mut() {
+                ui.checkbox(on, name.as_str());
+            }
+        });
+        ui.add_space(4.0);
+        ui.checkbox(&mut d.with_tracks, "Audiospuren mit Effekten und Voice-Changer mitgeben");
+        ui.add_space(10.0);
+        let any = d.scenes.iter().any(|x| x.2);
+        ui.horizontal(|ui| {
+            if connected {
+                if glass::button(ui, &st.tex, "An verbundene Geräte senden", Some(glass::accent()), any, 0.0).clicked() && any {
+                    action = Some(true);
+                }
+            }
+            if glass::button(ui, &st.tex, "Als Datei speichern …", if connected { None } else { Some(glass::accent()) }, !connected && any, 0.0).clicked() && any {
+                action = Some(false);
+            }
+            if glass::button(ui, &st.tex, "Abbrechen", None, false, 0.0).clicked() {
+                close = true;
+            }
+        });
+        if !connected {
+            ui.label(RichText::new("Die Datei kann die andere Person über Datei → Paket importieren öffnen. Direkt senden geht, wenn ihr unter „Zusammenarbeit“ verbunden seid.").size(10.5).color(glass::dim()));
+        }
+    });
+    if let Some(to_peers) = action {
+        let ids: Vec<u64> = d.scenes.iter().filter(|x| x.2).map(|x| x.0).collect();
+        let pkg = crate::exchange::make_package(&s.project.read(), &ids, d.with_tracks, &st.collab_name);
+        let summary = pkg.summary();
+        if to_peers {
+            st.net.send(crate::net::Cmd::SendPackage(pkg));
+            st.toast(format!("Gesendet: {summary}"), false);
+            close = true;
+        } else if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(format!("Szenen.{}", crate::exchange::PACKAGE_EXT))
+            .add_filter("Klarsicht-Paket", &[crate::exchange::PACKAGE_EXT])
+            .save_file()
+        {
+            match std::fs::write(&path, serde_json::to_string(&pkg).unwrap_or_default()) {
+                Ok(()) => st.toast(format!("Gespeichert: {summary}"), false),
+                Err(e) => st.toast(format!("Speichern fehlgeschlagen: {e}"), true),
+            }
+            close = true;
+        }
+    }
+    if close {
+        st.share = None;
+    }
+}
+
+fn offer_dialog(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
+    let first = st.net.offers.lock().first().map(|(f, p)| (f.clone(), p.summary()));
+    let Some((from, summary)) = first else { return };
+    let mut decision: Option<bool> = None;
+    glass_window("Szenen empfangen").show(ctx, |ui| {
+        ui.set_width(380.0);
+        ui.label(format!("{from} schickt dir {summary}."));
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if glass::button(ui, &st.tex, "Importieren", Some(glass::accent()), true, 120.0).clicked() {
+                decision = Some(true);
+            }
+            if glass::button(ui, &st.tex, "Ablehnen", None, false, 100.0).clicked() {
+                decision = Some(false);
+            }
+        });
+    });
+    if let Some(take) = decision {
+        let (_, pkg) = st.net.offers.lock().remove(0);
+        if take {
+            let msg = crate::exchange::import_package(&mut s.project.write(), &pkg);
+            s.touch();
+            st.toast(msg, false);
+        }
+    }
+}
+
+pub fn import_file(s: &Arc<Shared>, st: &mut UiState) {
+    let Some(path) = rfd::FileDialog::new().add_filter("Klarsicht-Paket", &[crate::exchange::PACKAGE_EXT, "json"]).pick_file() else { return };
+    let res = std::fs::read_to_string(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|t| serde_json::from_str::<crate::exchange::Package>(&t).map_err(|_| "Keine gültige Klarsicht-Paketdatei".to_string()));
+    match res {
+        Ok(pkg) => {
+            let msg = crate::exchange::import_package(&mut s.project.write(), &pkg);
+            s.touch();
+            st.toast(msg, false);
+        }
+        Err(e) => st.toast(e, true),
+    }
+}
+
+pub fn export_obs(s: &Arc<Shared>, st: &mut UiState) {
+    let Some(path) = rfd::FileDialog::new().set_file_name("Klarsicht.json").add_filter("OBS-Szenensammlung", &["json"]).save_file() else { return };
+    let name = path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Klarsicht".into());
+    let (json, lost) = {
+        let p = s.project.read();
+        (crate::exchange::to_obs(&p, &name), crate::exchange::obs_unsupported(&p))
+    };
+    match std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap_or_default()) {
+        Ok(()) => {
+            let mut msg = "Exportiert. In OBS: Szenensammlung → Importieren.".to_string();
+            if !lost.is_empty() {
+                msg.push_str(&format!("\nOBS kennt nicht: {}", lost.join("; ")));
+            }
+            st.toast(msg, false);
+        }
+        Err(e) => st.toast(format!("Export fehlgeschlagen: {e}"), true),
     }
 }

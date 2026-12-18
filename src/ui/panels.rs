@@ -91,6 +91,7 @@ impl TabViewer for Viewer<'_> {
             Tab::Effects => effects(ui, self.s, self.st),
             Tab::Controls => controls(ui, self.s, self.st),
             Tab::Stats => stats(ui, self.s),
+            Tab::Collab => collab(ui, self.s, self.st),
         }
     }
 }
@@ -1192,4 +1193,107 @@ pub fn demo_signals(s: &Arc<Shared>) {
             -20.0 - 40.0 * (x - 0.3).abs() + 8.0 * (t * 3.0 + b as f32 * 0.7).sin()
         })
         .collect();
+}
+
+// ---------------------------------------------------------------- Zusammenarbeit
+
+fn collab(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
+    use crate::net::{Cmd, Mode};
+    let v = st.net.view.lock().clone();
+    let w = ui.available_width();
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        match v.mode {
+            Mode::Off | Mode::Connecting => {
+                ui.label(RichText::new("Mehrere PCs und Laptops bearbeiten dasselbe Projekt: Szenen wechseln, Quellen verschieben, Szenen verschicken.").size(11.5).color(glass::dim()));
+                ui.add_space(4.0);
+                egui::Grid::new("collab").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                    ui.label("Dein Name");
+                    ui.add(egui::TextEdit::singleline(&mut st.collab_name).desired_width(f32::INFINITY));
+                    ui.end_row();
+                    ui.label("Raumcode");
+                    ui.add(egui::TextEdit::singleline(&mut st.collab_code).desired_width(f32::INFINITY));
+                    ui.end_row();
+                });
+                ui.add_space(6.0);
+                glass::section_label(ui, "Gastgeber sein");
+                ui.horizontal(|ui| {
+                    ui.label("Port");
+                    ui.add(egui::DragValue::new(&mut st.collab_port).range(1024..=65535));
+                });
+                if glass::button(ui, &st.tex, "Sitzung starten", Some(glass::accent()), true, w).clicked() {
+                    st.net.send(Cmd::Host { name: st.collab_name.clone(), code: st.collab_code.trim().to_string(), port: st.collab_port });
+                }
+                ui.add_space(8.0);
+                glass::section_label(ui, "Beitreten");
+                ui.add(egui::TextEdit::singleline(&mut st.collab_addr).hint_text("IP-Adresse oder Name, z. B. 192.168.1.20").desired_width(f32::INFINITY));
+                let label = if v.mode == Mode::Connecting { "Verbinde …" } else { "Verbinden" };
+                if glass::button(ui, &st.tex, label, None, false, w).clicked() && !st.collab_addr.trim().is_empty() {
+                    st.net.send(Cmd::Join { name: st.collab_name.clone(), code: st.collab_code.trim().to_string(), addr: st.collab_addr.trim().to_string() });
+                }
+                ui.label(
+                    RichText::new("Beim Beitreten übernimmst du das Projekt des Gastgebers. Dein bisheriges Projekt wird vorher als projekt-sicherung.json gesichert.")
+                        .size(10.5)
+                        .color(glass::dim()),
+                );
+            }
+            Mode::Hosting | Mode::Connected => {
+                if v.mode == Mode::Hosting {
+                    ui.label(RichText::new("Du bist Gastgeber").strong());
+                    for ip in &v.local_ips {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Adresse").color(glass::dim()));
+                            ui.label(RichText::new(format!("{ip}:{}", v.port)).monospace());
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Raumcode").color(glass::dim()));
+                        ui.label(RichText::new(&st.collab_code).monospace().strong());
+                    });
+                } else {
+                    ui.label(RichText::new(format!("Verbunden mit {}", v.host_name)).strong());
+                }
+                ui.add_space(4.0);
+                glass::section_label(ui, "Geräte in der Sitzung");
+                if v.peers.is_empty() {
+                    ui.label(RichText::new("Noch niemand verbunden").color(glass::dim()));
+                }
+                for p in &v.peers {
+                    ui.horizontal(|ui| {
+                        icons::show(ui, Icon::Monitor, 14.0, glass::OK);
+                        ui.label(p);
+                    });
+                }
+                ui.add_space(6.0);
+                let mut live = v.live_sync;
+                ui.horizontal(|ui| {
+                    if glass::toggle(ui, &mut live).changed() {
+                        st.net.view.lock().live_sync = live;
+                    }
+                    ui.label("Live gemeinsam bearbeiten");
+                });
+                ui.add_space(6.0);
+                if glass::button(ui, &st.tex, "Szenen an alle senden …", None, false, w).clicked() {
+                    let mut d = super::dialogs::ShareDialog::new(s);
+                    d.to_peers = true;
+                    st.share = Some(d);
+                }
+                if glass::button(ui, &st.tex, "Sitzung beenden", Some(glass::REC), false, w).clicked() {
+                    st.net.send(Cmd::Stop);
+                }
+            }
+        }
+        if let Some(e) = &v.error {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                icons::show(ui, Icon::Warn, 14.0, glass::WARN);
+                ui.label(RichText::new(e).size(11.5).color(glass::WARN));
+            });
+        }
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new("Übers Internet: beim Gastgeber den Port im Router weiterleiten oder ein VPN wie Tailscale oder ZeroTier nutzen. Die Verbindung ist nicht verschlüsselt, der Raumcode schützt nur vor versehentlichem Beitreten.")
+                .size(10.5)
+                .color(glass::dim()),
+        );
+    });
 }

@@ -35,3 +35,8 @@ fn write_atomic(name: &str, content: &str) {
         let _ = std::fs::rename(&tmp, d.join(name));
     }
 }
+
+/// Sicherung des eigenen Projekts, bevor ein fremdes übernommen wird.
+pub fn backup_project(p: &Project) {
+    write_atomic("projekt-sicherung.json", &serde_json::to_string_pretty(p).unwrap_or_default());
+}

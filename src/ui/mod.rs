@@ -25,11 +25,21 @@ pub enum Tab {
     Effects,
     Controls,
     Stats,
+    Collab,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 8] =
-        [Tab::Preview, Tab::Scenes, Tab::Sources, Tab::Properties, Tab::Mixer, Tab::Effects, Tab::Controls, Tab::Stats];
+    pub const ALL: [Tab; 9] = [
+        Tab::Preview,
+        Tab::Scenes,
+        Tab::Sources,
+        Tab::Properties,
+        Tab::Mixer,
+        Tab::Effects,
+        Tab::Controls,
+        Tab::Collab,
+        Tab::Stats,
+    ];
     pub fn title(&self) -> &'static str {
         match self {
             Tab::Preview => "Vorschau",
@@ -40,6 +50,7 @@ impl Tab {
             Tab::Effects => "Effekte & Voice-Changer",
             Tab::Controls => "Steuerung",
             Tab::Stats => "Statistik",
+            Tab::Collab => "Zusammenarbeit",
         }
     }
 }
@@ -48,7 +59,7 @@ pub fn default_layout() -> DockState<Tab> {
     let mut d = DockState::new(vec![Tab::Preview]);
     let s = d.main_surface_mut();
     let [main, bottom] = s.split_below(NodeIndex::root(), 0.64, vec![Tab::Mixer, Tab::Effects]);
-    let [_, right] = s.split_right(main, 0.78, vec![Tab::Controls, Tab::Stats]);
+    let [_, right] = s.split_right(main, 0.78, vec![Tab::Controls, Tab::Collab, Tab::Stats]);
     let [_, _] = s.split_below(right, 0.45, vec![Tab::Properties]);
     let [_, left] = s.split_left(bottom, 0.34, vec![Tab::Scenes]);
     let [_, _] = s.split_right(left, 0.5, vec![Tab::Sources]);
@@ -88,6 +99,12 @@ pub struct UiState {
     pub translucent: bool,
     pub focus_tab: Option<Tab>,
     pub demo: bool,
+    pub net: Arc<crate::net::Net>,
+    pub share: Option<dialogs::ShareDialog>,
+    pub collab_name: String,
+    pub collab_code: String,
+    pub collab_addr: String,
+    pub collab_port: u16,
 }
 
 impl UiState {
@@ -106,8 +123,11 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, shared: Arc<Shared>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, shared: Arc<Shared>, net: Arc<crate::net::Net>) -> Self {
         *shared.repaint.lock() = Some(cc.egui_ctx.clone());
+        if std::env::var("KLARSICHT_LIGHT").is_ok() {
+            shared.project.write().settings.light = true;
+        }
         glass::set_light(shared.project.read().settings.light);
         glass::apply_theme(&cc.egui_ctx);
         load_system_font(&cc.egui_ctx);
@@ -152,6 +172,12 @@ impl App {
                 translucent,
                 focus_tab: std::env::var("KLARSICHT_FOCUS").ok().and_then(|f| Tab::ALL.into_iter().find(|t| format!("{t:?}") == f)),
                 demo: std::env::var("KLARSICHT_DEMO").is_ok(),
+                net,
+                share: None,
+                collab_name: std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "Mein PC".into()),
+                collab_code: format!("{:04}", (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0) / 7) % 10_000),
+                collab_addr: String::new(),
+                collab_port: crate::net::DEFAULT_PORT,
             },
             shared,
             dock,
@@ -205,6 +231,25 @@ impl App {
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(8.0, 6.0))), |ui| {
             ui.horizontal_centered(|ui| {
                 ui.add_space(130.0);
+                ui.menu_button(egui::RichText::new("Datei ▾").color(glass::dim()), |ui| {
+                    if ui.button("Als OBS-Szenensammlung exportieren …").clicked() {
+                        dialogs::export_obs(&self.shared, &mut self.st);
+                        ui.close();
+                    }
+                    if ui.button("Szenen teilen …").clicked() {
+                        self.st.share = Some(dialogs::ShareDialog::new(&self.shared));
+                        ui.close();
+                    }
+                    if ui.button("Paket importieren …").clicked() {
+                        dialogs::import_file(&self.shared, &mut self.st);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Zusammenarbeit …").clicked() {
+                        self.st.focus_tab = Some(Tab::Collab);
+                        ui.close();
+                    }
+                });
                 let menu = ui.menu_button(egui::RichText::new("Ansicht ▾").color(glass::dim()), |ui| {
                     ui.label(egui::RichText::new("Panels einblenden").color(glass::dim()).size(11.0));
                     for tab in Tab::ALL {
@@ -296,6 +341,16 @@ impl App {
             ui.label(dim(format!("{:.0} fps", st.fps)));
             ui.label(dim(format!("Bildaufbau {:.1} ms", st.render_ms)));
             ui.label(dim(format!("Ausgelassen {}", st.dropped + rs.dropped + ss.dropped)));
+            let nv = self.st.net.view.lock().clone();
+            match nv.mode {
+                crate::net::Mode::Hosting => {
+                    ui.label(egui::RichText::new(format!("⇄ Gastgeber · {} verbunden", nv.peers.len())).size(11.5).color(glass::accent()));
+                }
+                crate::net::Mode::Connected => {
+                    ui.label(egui::RichText::new(format!("⇄ verbunden mit {}", nv.host_name)).size(11.5).color(glass::accent()));
+                }
+                _ => {}
+            }
             if rs.running {
                 let secs = rs.started.map(|s| s.elapsed().as_secs()).unwrap_or(0);
                 ui.label(egui::RichText::new(format!("● REC {}", hms(secs))).size(11.5).color(glass::REC));

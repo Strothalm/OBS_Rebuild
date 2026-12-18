@@ -104,18 +104,78 @@ pub fn start_stream(out: &mut Outputs, s: &Settings) -> Result<(), String> {
     if out.stream.is_some() {
         return Err("Stream läuft bereits".into());
     }
-    if s.stream_server.trim().is_empty() {
-        return Err("Kein Stream-Server eingetragen (Einstellungen → Stream)".into());
-    }
-    let mut url = s.stream_server.trim().trim_end_matches('/').to_string();
-    if !s.stream_key.trim().is_empty() {
-        url = format!("{url}/{}", s.stream_key.trim());
+    let targets = stream_targets(s);
+    if targets.is_empty() {
+        return Err("Kein Stream-Ziel eingetragen (Einstellungen → Stream)".into());
     }
     let status: StatusRef = Arc::new(Mutex::new(SinkStatus::default()));
-    let sink = FfmpegSink::start(s, Target::Rtmp(url), status.clone())?;
+    let sink = FfmpegSink::start(s, Target::Stream(targets), status.clone())?;
     out.stream_status = status;
     out.stream = Some(Box::new(sink));
     Ok(())
+}
+
+/// Alle Ziele: Hauptserver (+ Schlüssel) und weitere Ziele (eine vollständige Adresse pro Zeile).
+pub fn stream_targets(s: &Settings) -> Vec<String> {
+    let mut v = Vec::new();
+    let server = s.stream_server.trim().trim_end_matches('/');
+    if !server.is_empty() {
+        let key = s.stream_key.trim();
+        let proto = protocol(server);
+        if key.is_empty() {
+            v.push(server.to_string());
+        } else if proto == "srt" {
+            // Bei SRT steckt der Schlüssel als streamid in der Adresse.
+            let sep = if server.contains('?') { '&' } else { '?' };
+            v.push(format!("{server}{sep}streamid={key}"));
+        } else {
+            v.push(format!("{server}/{key}"));
+        }
+    }
+    for line in s.extra_streams.lines() {
+        let l = line.trim();
+        if !l.is_empty() && !l.starts_with('#') {
+            v.push(l.to_string());
+        }
+    }
+    v
+}
+
+pub fn protocol(url: &str) -> &'static str {
+    let l = url.to_ascii_lowercase();
+    if l.starts_with("rtmps://") {
+        "rtmps"
+    } else if l.starts_with("rtmp://") {
+        "rtmp"
+    } else if l.starts_with("srt://") {
+        "srt"
+    } else if l.starts_with("rist://") {
+        "rist"
+    } else if l.starts_with("udp://") || l.starts_with("tcp://") {
+        "udp"
+    } else if l.starts_with("http://") || l.starts_with("https://") {
+        "whip"
+    } else {
+        "?"
+    }
+}
+
+/// Container-Format für ffmpeg je nach Protokoll.
+fn muxer(url: &str) -> &'static str {
+    match protocol(url) {
+        "rtmp" | "rtmps" => "flv",
+        "whip" => "whip",
+        _ => "mpegts",
+    }
+}
+
+/// Adresse ohne Streamschlüssel, für die Anzeige.
+pub fn redact(url: &str) -> String {
+    let base = url.split('?').next().unwrap_or(url);
+    match protocol(url) {
+        "rtmp" | "rtmps" => base.rsplit_once('/').map(|(a, _)| format!("{a}/•••")).unwrap_or_else(|| base.to_string()),
+        _ => base.to_string(),
+    }
 }
 
 pub fn stop_stream(out: &mut Outputs) {
@@ -206,7 +266,8 @@ fn pick_encoder(ffmpeg: &PathBuf, codec: Codec) -> &'static str {
 
 pub enum Target {
     File(PathBuf),
-    Rtmp(String),
+    /// Ein oder mehrere Stream-Ziele (mehrere = Multistream über den tee-Muxer).
+    Stream(Vec<String>),
 }
 
 pub struct FfmpegSink {
@@ -253,10 +314,28 @@ impl FfmpegSink {
                 args.push(p.to_string_lossy().to_string());
                 p.to_string_lossy().to_string()
             }
-            Target::Rtmp(url) => {
-                args.extend(["-f".to_string(), "flv".to_string(), url.clone()]);
-                // Streamschlüssel nicht anzeigen.
-                url.rsplit_once('/').map(|(a, _)| format!("{a}/•••")).unwrap_or_default()
+            Target::Stream(urls) => {
+                if urls.len() == 1 {
+                    let u = &urls[0];
+                    args.extend(["-f".to_string(), muxer(u).to_string()]);
+                    if protocol(u) == "srt" || protocol(u) == "udp" {
+                        args.extend(["-mpegts_flags".to_string(), "+resend_headers".to_string()]);
+                    }
+                    args.push(u.clone());
+                } else {
+                    // Einmal kodieren, an alle Ziele senden. Fällt ein Ziel aus, laufen die anderen weiter.
+                    let tee = urls
+                        .iter()
+                        .map(|u| format!("[f={}:onfail=ignore]{}", muxer(u), u.replace('|', "%7C")))
+                        .collect::<Vec<_>>()
+                        .join("|");
+                    args.extend(["-flags".into(), "+global_header".into(), "-f".into(), "tee".into(), tee]);
+                }
+                if urls.len() == 1 {
+                    redact(&urls[0])
+                } else {
+                    format!("{} Ziele: {}", urls.len(), urls.iter().map(|u| redact(u)).collect::<Vec<_>>().join(", "))
+                }
             }
         };
 
@@ -529,8 +608,97 @@ mod win_rec {
 mod tests {
     use super::*;
     #[test]
+    fn stream_targets_and_muxers() {
+        let mut s = Settings::default();
+        s.stream_server = "rtmp://live.twitch.tv/app/".into();
+        s.stream_key = "geheim".into();
+        s.extra_streams = "srt://example.org:9000\n# Kommentar\nrtmps://a.example/live/x".into();
+        let t = stream_targets(&s);
+        assert_eq!(t, vec!["rtmp://live.twitch.tv/app/geheim", "srt://example.org:9000", "rtmps://a.example/live/x"]);
+        assert_eq!(muxer(&t[0]), "flv");
+        assert_eq!(muxer(&t[1]), "mpegts");
+        assert!(!redact(&t[0]).contains("geheim"));
+        s.stream_server = "srt://ingest.example:1935".into();
+        assert_eq!(stream_targets(&s)[0], "srt://ingest.example:1935?streamid=geheim");
+    }
+
+    #[test]
     fn civil_date() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(20_805), (2026, 12, 18));
+    }
+}
+
+#[cfg(test)]
+mod ffmpeg_tests {
+    use super::*;
+
+    /// Schickt 3 Sekunden Testbild und Ton durch ffmpeg. Läuft nur, wenn ffmpeg vorhanden ist.
+    fn feed(sink: &mut dyn Sink, s: &Settings) {
+        let frame = vec![128u8; (s.width * s.height * 4) as usize];
+        let audio: Vec<f32> = (0..960).map(|i| ((i as f32) * 0.05).sin() * 0.3).collect();
+        let t0 = Instant::now();
+        for i in 0..(s.fps * 3) {
+            sink.video(&frame, s.width, s.height, t0.elapsed());
+            for _ in 0..(100 / s.fps).max(1) {
+                sink.audio(&audio);
+            }
+            let next = Duration::from_secs_f64((i + 1) as f64 / s.fps as f64);
+            if let Some(d) = next.checked_sub(t0.elapsed()) {
+                std::thread::sleep(d);
+            }
+        }
+    }
+
+    fn settings() -> Option<Settings> {
+        let mut s = Settings::default();
+        s.width = 640;
+        s.height = 360;
+        s.fps = 30;
+        s.bitrate_kbps = 1500;
+        find_ffmpeg(&s)?;
+        Some(s)
+    }
+
+    #[test]
+    fn records_file_with_video_and_audio() {
+        let Some(s) = settings() else { return };
+        let path = std::env::temp_dir().join(format!("klarsicht-test-{}.mkv", std::process::id()));
+        let status: StatusRef = Arc::new(Mutex::new(SinkStatus::default()));
+        let mut sink = FfmpegSink::start(&s, Target::File(path.clone()), status.clone()).unwrap();
+        feed(&mut sink, &s);
+        Box::new(sink).stop();
+        let t = Instant::now();
+        while status.lock().running && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let out = Command::new("ffprobe")
+            .args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let streams = String::from_utf8_lossy(&out.stdout).to_string();
+        let _ = std::fs::remove_file(&path);
+        assert!(streams.contains("video") && streams.contains("audio"), "Streams: {streams:?}, Fehler: {:?}", status.lock().error);
+    }
+
+    #[test]
+    fn multistream_to_two_targets() {
+        let Some(s) = settings() else { return };
+        let a = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let b = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        a.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        b.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        let urls = vec![format!("udp://{}", a.local_addr().unwrap()), format!("udp://{}", b.local_addr().unwrap())];
+        let status: StatusRef = Arc::new(Mutex::new(SinkStatus::default()));
+        let mut sink = FfmpegSink::start(&s, Target::Stream(urls), status.clone()).unwrap();
+        let h = std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            (a.recv(&mut buf).is_ok(), b.recv(&mut buf).is_ok())
+        });
+        feed(&mut sink, &s);
+        let (ga, gb) = h.join().unwrap();
+        Box::new(sink).stop();
+        assert!(ga && gb, "Ziele erhielten Daten: {ga} {gb}, Fehler: {:?}", status.lock().error);
     }
 }

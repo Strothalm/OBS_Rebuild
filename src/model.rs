@@ -2,6 +2,17 @@
 //! Alles hier wird als JSON gespeichert.
 
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
+
+fn session_salt() -> u32 {
+    static SALT: OnceLock<u32> = OnceLock::new();
+    *SALT.get_or_init(|| {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let x = (t as u64) ^ ((std::process::id() as u64) << 17) ^ 0x9E37_79B9_7F4A_7C15;
+        let x = (x ^ (x >> 31)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        ((x ^ (x >> 29)) as u32) | 1
+    })
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum SourceKind {
@@ -254,6 +265,9 @@ pub struct Settings {
     pub transition_ms: u32,
     /// Quellen von Szenen, die gerade nicht laufen, werden angehalten (spart RAM und CPU).
     pub suspend_hidden: bool,
+    /// Weitere Stream-Ziele, eine vollständige Adresse pro Zeile (Multistream).
+    #[serde(default)]
+    pub extra_streams: String,
     /// Helles statt schwarzes Design.
     #[serde(default)]
     pub light: bool,
@@ -279,6 +293,7 @@ impl Default for Settings {
             transition_ms: 300,
             suspend_hidden: true,
             light: false,
+            extra_streams: String::new(),
         }
     }
 }
@@ -293,9 +308,11 @@ pub struct Project {
 }
 
 impl Project {
+    /// Neue ID. Die oberen 32 Bit sind pro Programmstart zufällig, damit Geräte,
+    /// die gemeinsam an einem Projekt arbeiten, keine gleichen IDs vergeben.
     pub fn new_id(&mut self) -> u64 {
         self.next_id += 1;
-        self.next_id
+        ((session_salt() as u64) << 32) | (self.next_id & 0xFFFF_FFFF)
     }
 
     pub fn active_scene(&self) -> Option<&Scene> {
