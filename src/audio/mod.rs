@@ -267,6 +267,8 @@ fn run(shared: Arc<Shared>) {
     let mut extras: HashMap<u64, dsp::TrackExtra> = HashMap::new();
     // Push-to-talk/-mute: wann die Taste zuletzt gedrückt war.
     let mut ptt_last: Option<Instant> = None;
+    // Spitzenpegel je Spur (für Ducking anderer Spuren).
+    let mut peaks: HashMap<u64, f32> = HashMap::new();
     let mut ptm_last: Option<Instant> = None;
     let mut limiter = dsp::Limiter::new();
     // Aufnahmespuren 1–6 (wie in OBS) mit eigenem Begrenzer.
@@ -378,6 +380,10 @@ fn run(shared: Arc<Shared>) {
             let dsp = dsps.entry(t.id).or_insert_with(dsp::TrackDsp::new);
             dsp.process(&t.fx, &mut buf);
             ex.dynamics(&t.fx, &mut buf);
+            if t.fx.duck.enabled {
+                let key = t.fx.duck.source.and_then(|id| peaks.get(&id).copied()).unwrap_or(0.0);
+                ex.duck(&t.fx, key, &mut buf);
+            }
             // Audioquelle einer Szene: nur hörbar, wenn die Szene live ist.
             let scene_live = t.source_uid.is_none_or(crate::sources::media::is_active);
             let hold = Duration::from_millis(t.ptt_delay_ms as u64);
@@ -395,6 +401,7 @@ fn run(shared: Arc<Shared>) {
             }
             m.rms[0] = (m.rms[0] / BLOCK as f32).sqrt();
             m.rms[1] = (m.rms[1] / BLOCK as f32).sqrt();
+            peaks.insert(t.id, m.peak[0].max(m.peak[1]));
             meters.insert(t.id, m);
             ex.place(t.mono, t.balance, t.sync_ms, &mut buf);
             if !t.monitor_only {

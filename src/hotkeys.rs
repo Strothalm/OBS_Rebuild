@@ -41,6 +41,8 @@ pub enum Action {
     EditTransform,
     Multiview,
     CenterScreen,
+    /// Eine bestimmte Quelle ein- bzw. ausblenden (wie „Zeigen/Verstecken“ in OBS).
+    ToggleItem(u64),
 }
 
 impl Action {
@@ -83,6 +85,7 @@ impl Action {
             Action::EditTransform => "Transformieren bearbeiten".into(),
             Action::Multiview => "Multiview öffnen".into(),
             Action::CenterScreen => "Auf Leinwand zentrieren".into(),
+            Action::ToggleItem(_) => "Quelle ein-/ausblenden".into(),
         }
     }
 
@@ -93,6 +96,7 @@ impl Action {
             Action::MuteMic | Action::MuteDesktop | Action::PushToTalk | Action::PushToMute => "Audio",
             Action::MediaPlayPause | Action::MediaRestart | Action::MediaStop | Action::MediaNext | Action::MediaPrev => "Medien",
             Action::Multiview => "Ansicht",
+            Action::ToggleItem(_) => "Quellen ein-/ausblenden",
             Action::OnAir | Action::Fullscreen | Action::ZoomReset | Action::Help | Action::Settings => "Ansicht",
             _ => "Quellen bearbeiten",
         }

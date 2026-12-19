@@ -211,7 +211,10 @@ pub fn show(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
                             Page::Output => output_page(ui, &mut set, &mut ui_state),
                             Page::Audio => audio(ui, &mut set),
                             Page::Video => video(ui, &mut set, busy),
-                            Page::Hotkeys => hotkeys_page(ui, &mut set, &mut ui_state),
+                            Page::Hotkeys => {
+                                let items: Vec<(u64, String)> = s.project.read().scenes.iter().flat_map(|sc| sc.items.iter().map(move |i| (i.id, format!("{} · {}", sc.name, i.name)))).collect();
+                                hotkeys_page(ui, &mut set, &mut ui_state, &items)
+                            }
                             Page::Accessibility => accessibility(ui, &mut set),
                             Page::Advanced => advanced(ui, &mut set),
                         }
@@ -250,6 +253,8 @@ pub fn show(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
                 let combo = Combo::new(key.name(), m.command, m.shift, m.alt);
                 if let Some(b) = set.hotkeys.iter_mut().find(|b| b.action == action) {
                     b.combo = combo;
+                } else {
+                    set.hotkeys.push(crate::hotkeys::Binding { action, combo });
                 }
                 ui_state.capture = None;
             }
@@ -588,7 +593,7 @@ fn video(ui: &mut Ui, set: &mut Settings, busy: bool) {
     });
 }
 
-fn hotkeys_page(ui: &mut Ui, set: &mut Settings, us: &mut SettingsUi) {
+fn hotkeys_page(ui: &mut Ui, set: &mut Settings, us: &mut SettingsUi, items: &[(u64, String)]) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("Suchen").color(glass::dim()));
         ui.add(egui::TextEdit::singleline(&mut us.filter).desired_width(260.0));
@@ -632,6 +637,27 @@ fn hotkeys_page(ui: &mut Ui, set: &mut Settings, us: &mut SettingsUi) {
                     }
                     if dup {
                         ui.label(RichText::new("doppelt belegt").size(11.0).color(glass::WARN));
+                    }
+                });
+            }
+        });
+    }
+    // Je Quelle ein eigenes Kürzel zum Ein-/Ausblenden.
+    let list: Vec<&(u64, String)> = items.iter().filter(|(_, n)| n.to_lowercase().contains(&filter)).collect();
+    if !list.is_empty() {
+        section(ui, "Quellen ein-/ausblenden", |ui| {
+            for (id, name) in list {
+                let a = Action::ToggleItem(*id);
+                let combo = hotkeys::combo_for(&set.hotkeys, a);
+                ui.horizontal(|ui| {
+                    ui.add_sized([300.0, 22.0], egui::Label::new(name).truncate().halign(egui::Align::LEFT));
+                    let capturing = us.capture == Some(a);
+                    let text = if capturing { "Taste drücken …".to_string() } else { combo.label() };
+                    if ui.add_sized([200.0, 24.0], egui::Button::new(RichText::new(text).monospace()).selected(capturing)).clicked() {
+                        us.capture = Some(a);
+                    }
+                    if ui.small_button("✕").on_hover_text("Belegung entfernen").clicked() {
+                        set.hotkeys.retain(|b| b.action != a);
                     }
                 });
             }

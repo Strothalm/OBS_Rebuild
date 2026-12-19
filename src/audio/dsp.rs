@@ -601,6 +601,7 @@ impl Limiter {
 /// Zusätzliche OBS-Bausteine je Spur: Verstärkung, Polarität, Expander, Limiter,
 /// Balance, Mono und Synchronisationsversatz.
 pub struct TrackExtra {
+    duck_gain: f32,
     exp_env: f32,
     exp_gain: f32,
     lim_gain: f32,
@@ -615,7 +616,7 @@ impl Default for TrackExtra {
 
 impl TrackExtra {
     pub fn new() -> Self {
-        Self { exp_env: 0.0, exp_gain: 1.0, lim_gain: 1.0, delay: std::collections::VecDeque::new() }
+        Self { duck_gain: 1.0, exp_env: 0.0, exp_gain: 1.0, lim_gain: 1.0, delay: std::collections::VecDeque::new() }
     }
 
     /// Vor den Effekten: Verstärkung und Polarität.
@@ -665,6 +666,28 @@ impl TrackExtra {
         }
     }
 
+    /// Ducking: `key_peak` ist der Spitzenpegel der auslösenden Spur (linear).
+    pub fn duck(&mut self, fx: &Fx, key_peak: f32, data: &mut [f32]) {
+        if !fx.duck.enabled {
+            self.duck_gain = 1.0;
+            return;
+        }
+        let d = &fx.duck;
+        let key_db = 20.0 * key_peak.max(1e-9).log10();
+        let target = if key_db > d.threshold_db { 10f32.powf(d.amount_db.clamp(-60.0, 0.0) / 20.0) } else { 1.0 };
+        let frames = (data.len() / 2).max(1) as f32;
+        let ms = if target < self.duck_gain { d.attack_ms } else { d.release_ms }.max(1.0);
+        let k = 1.0 - (-frames / (ms * 0.001 * RATE)).exp();
+        let start = self.duck_gain;
+        let end = start + (target - start) * k;
+        for (i, fr) in data.chunks_exact_mut(2).enumerate() {
+            let g = start + (end - start) * (i as f32 / frames);
+            fr[0] *= g;
+            fr[1] *= g;
+        }
+        self.duck_gain = end;
+    }
+
     /// Mono, Balance und Versatz (am Ende der Kette).
     pub fn place(&mut self, mono: bool, balance: f32, sync_ms: u32, data: &mut [f32]) {
         let b = balance.clamp(-1.0, 1.0);
@@ -700,6 +723,28 @@ impl TrackExtra {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ducking_lowers_while_key_is_loud() {
+        let mut fx = Fx::default();
+        fx.duck.enabled = true;
+        fx.duck.amount_db = -20.0;
+        let mut x = TrackExtra::new();
+        for _ in 0..100 {
+            let mut d = vec![1.0f32; 960];
+            x.duck(&fx, 0.5, &mut d);
+        }
+        let mut d = vec![1.0f32; 960];
+        x.duck(&fx, 0.5, &mut d);
+        assert!((d[959] - 0.1).abs() < 0.01, "{}", d[959]);
+        for _ in 0..300 {
+            let mut d = vec![1.0f32; 960];
+            x.duck(&fx, 0.0, &mut d);
+        }
+        let mut d = vec![1.0f32; 960];
+        x.duck(&fx, 0.0, &mut d);
+        assert!(d[959] > 0.95);
+    }
 
     #[test]
     fn extra_balance_mono_delay() {

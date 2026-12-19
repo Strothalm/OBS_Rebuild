@@ -30,12 +30,12 @@ pub fn dock_style(style: &mut egui_dock::Style) {
     style.tab_bar.corner_radius = CornerRadius::same(12);
     style.tab.hline_below_active_tab_name = false;
     style.tab.tab_body.bg_fill = glass::glass_fill();
-    style.tab.tab_body.stroke = Stroke::new(1.0, glass::fg(16));
+    style.tab.tab_body.stroke = Stroke::new(1.0, glass::fg(20));
     style.tab.tab_body.corner_radius = CornerRadius::same(16);
     style.tab.tab_body.inner_margin = Margin::same(10);
     let r = CornerRadius::same(10);
-    style.tab.active.bg_fill = glass::fg(30);
-    style.tab.active.outline_color = glass::fg(40);
+    style.tab.active.bg_fill = glass::fg(34);
+    style.tab.active.outline_color = glass::fg(52);
     style.tab.active.text_color = glass::text();
     style.tab.active.corner_radius = r;
     style.tab.focused = style.tab.active.clone();
@@ -74,13 +74,14 @@ impl TabViewer for Viewer<'_> {
     }
 
     fn ui(&mut self, ui: &mut Ui, tab: &mut Tab) {
-        // Leichter Glanz oben im Panel.
+        // Glanz oben im Panel und eine helle Glaskante (Liquid Glass).
         let body = ui.max_rect().expand(10.0);
-        let sheen = Rect::from_min_max(body.min, Pos2::new(body.max.x, body.min.y + body.height().min(90.0)));
+        let sheen = Rect::from_min_max(body.min, Pos2::new(body.max.x, body.min.y + body.height().min(120.0)));
         ui.painter().add(
-            egui::epaint::RectShape::filled(sheen, CornerRadius { nw: 16, ne: 16, sw: 0, se: 0 }, Color32::from_white_alpha(120))
+            egui::epaint::RectShape::filled(sheen, CornerRadius { nw: 16, ne: 16, sw: 0, se: 0 }, Color32::from_white_alpha(if glass::is_light() { 90 } else { 150 }))
                 .with_texture(self.st.tex.sheen.id(), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))),
         );
+        glass::rim(&ui.painter().with_clip_rect(body.expand(1.0)), body, 16);
         match tab {
             Tab::Preview => preview(ui, self.s, self.st),
             Tab::Scenes => scenes(ui, self.s, self.st),
@@ -1310,6 +1311,26 @@ fn effects(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                     glass::knob(ui, &mut fx.comp.release_ms, 20.0, 1000.0, 120.0, "Release", |v| format!("{v:.0} ms"), en);
                     glass::knob(ui, &mut fx.comp.makeup_db, 0.0, 24.0, 4.0, "Aufholen", |v| format!("{v:+.1} dB"), en);
                 });
+                ui.separator();
+                glass::card_header(ui, "Ducking (Sidechain)", Some(&mut fx.duck.enabled));
+                let en = fx.duck.enabled;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Leiser, wenn diese Spur spricht:").size(11.5).color(glass::dim()));
+                    let cur = fx.duck.source.and_then(|id| tracks.iter().find(|t| t.0 == id)).map(|t| t.1.clone()).unwrap_or("– wählen –".into());
+                    egui::ComboBox::from_id_salt("duck-src").selected_text(cur).show_ui(ui, |ui| {
+                        for (id, name) in &tracks {
+                            if ui.selectable_label(fx.duck.source == Some(*id), name).clicked() {
+                                fx.duck.source = Some(*id);
+                            }
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    glass::knob(ui, &mut fx.duck.threshold_db, -60.0, 0.0, -35.0, "Schwelle", |v| format!("{v:.0} dB"), en);
+                    glass::knob(ui, &mut fx.duck.amount_db, -40.0, 0.0, -15.0, "Absenken", |v| format!("{v:.0} dB"), en);
+                    glass::knob(ui, &mut fx.duck.attack_ms, 1.0, 500.0, 30.0, "Attack", |v| format!("{v:.0} ms"), en);
+                    glass::knob(ui, &mut fx.duck.release_ms, 50.0, 3000.0, 600.0, "Release", |v| format!("{v:.0} ms"), en);
+                });
             });
                     }
                     5 => {
@@ -1456,8 +1477,8 @@ fn controls(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let half = (w - ui.spacing().item_spacing.x) / 2.0;
-            if glass::button(ui, &st.tex, if replay { "Puffer stoppen" } else { "Wiederholungspuffer" }, None, replay, half).on_hover_text("Hält die letzten Sekunden bereit (Einstellungen → Ausgabe). Mit „Speichern“ bzw. F8 als Datei sichern.").clicked() {
+            let half = ((w - ui.spacing().item_spacing.x) / 2.0 - 1.0).max(60.0);
+            if glass::button(ui, &st.tex, if replay { "Replay stoppen" } else { "Replay starten" }, None, replay, half).on_hover_text("Hält die letzten Sekunden bereit (Einstellungen → Ausgabe). Mit „Speichern“ bzw. F8 als Datei sichern.").clicked() {
                 let set = s.project.read().settings.clone();
                 let mut o = s.outputs.lock();
                 if replay {
@@ -1467,7 +1488,7 @@ fn controls(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                     st.toast(e, true);
                 }
             }
-            if glass::button(ui, &st.tex, "Speichern", Some(glass::accent()), false, half).clicked() {
+            if glass::button(ui, &st.tex, "Replay sichern", Some(glass::accent()), false, half).on_hover_text("Letzte Sekunden speichern (F8)").clicked() {
                 super::actions::save_replay(s, st);
             }
         });

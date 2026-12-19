@@ -14,6 +14,7 @@ mod settings;
 mod collections;
 mod source_props;
 mod transform;
+mod wizard;
 pub mod splash;
 mod panels;
 
@@ -157,6 +158,7 @@ pub struct UiState {
     pub keep_aspect: bool,
     pub prompt: Option<collections::Prompt>,
     pub show_log: bool,
+    pub wizard: Option<wizard::Wizard>,
     pub transform_clip: Option<menus::Transform>,
     /// Kamera-Formate, die gerade abgefragt wurden (Index → Liste).
     pub cam_formats: std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<u32, Vec<(u32, u32, u32)>>>>,
@@ -318,6 +320,7 @@ impl App {
                 keep_aspect: true,
                 prompt: None,
                 show_log: false,
+                wizard: None,
                 transform_clip: None,
                 cam_formats: Default::default(),
                 filter_sel: None,
@@ -365,7 +368,90 @@ impl App {
             me.st.tutorial = None;
             me.st.role_dialog = false;
         }
+        if let Ok(what) = std::env::var("MLGRT_SHOWCASE") {
+            me.showcase(&what);
+        }
         me
+    }
+
+    /// Nur für Screenshots und Tests: Beispielquellen anlegen und einen Dialog öffnen.
+    fn showcase(&mut self, what: &str) {
+        use crate::model::*;
+        let dir = std::env::temp_dir().join("mlgrt-showcase");
+        let _ = std::fs::create_dir_all(&dir);
+        let mut imgs = vec![];
+        for (i, c) in [[200u8, 60, 80], [40, 120, 220], [60, 180, 110]].iter().enumerate() {
+            let p = dir.join(format!("bild{i}.png"));
+            let _ = image::RgbaImage::from_fn(640, 360, |x, y| image::Rgba([c[0].saturating_add((x / 8) as u8), c[1], c[2].saturating_add((y / 6) as u8), 255])).save(&p);
+            imgs.push(p.to_string_lossy().to_string());
+        }
+        let mut p = self.shared.project.write();
+        let sid = p.new_id();
+        let mut sc = Scene::new(sid, "Showcase".into());
+        let mut add = |p: &mut Project, sc: &mut Scene, name: &str, kind: SourceKind, r: [f32; 4]| {
+            let mut it = p.new_item(name.into(), kind);
+            (it.x, it.y, it.w, it.h) = (r[0], r[1], r[2], r[3]);
+            it.fit_pending = false;
+            let id = it.id;
+            sc.items.push(it);
+            id
+        };
+        add(&mut p, &mut sc, "Hintergrund", SourceKind::Color { color: [18, 20, 30, 255] }, [0.0, 0.0, 1920.0, 1080.0]);
+        add(&mut p, &mut sc, "Diashow", SourceKind::Slideshow(SlideCfg { files: imgs.clone(), interval_ms: 2000, ..Default::default() }), [80.0, 120.0, 960.0, 540.0]);
+        let media = add(&mut p, &mut sc, "Trailer", SourceKind::Media(MediaCfg { files: vec![dir.join("clip.mp4").to_string_lossy().to_string()], looping: true, ..Default::default() }), [1100.0, 120.0, 720.0, 405.0]);
+        add(
+            &mut p,
+            &mut sc,
+            "Titel",
+            SourceKind::Text {
+                text: "Schülerzeitung LIVE".into(),
+                size: 96.0,
+                color: [255, 220, 120, 255],
+                shadow: true,
+                ext: TextExt { outline: true, outline_size: 4.0, gradient: true, color2: [255, 120, 60, 255], ..Default::default() },
+            },
+            [80.0, 720.0, 900.0, 140.0],
+        );
+        add(
+            &mut p,
+            &mut sc,
+            "Countdown",
+            SourceKind::Clock(ClockCfg { mode: ClockMode::CountdownFor, duration_s: 300, prefix: "Start in ".into(), ext: TextExt { bg: [0, 0, 0, 150], ..Default::default() }, ..Default::default() }),
+            [1100.0, 760.0, 600.0, 120.0],
+        );
+        let first = p.scenes.first().map(|x| x.id).unwrap_or(0);
+        add(&mut p, &mut sc, "Hauptszene (verschachtelt)", SourceKind::SceneRef { scene: first }, [1500.0, 560.0, 320.0, 180.0]);
+        let mut rotated = 0;
+        if let Some(it) = sc.items.iter_mut().find(|i| i.name == "Diashow") {
+            it.angle = -4.0;
+            rotated = it.id;
+        }
+        p.scenes.push(sc);
+        p.active = p.scenes.len() - 1;
+        drop(p);
+        // Kleines Video für die Medienquelle erzeugen (falls ffmpeg da ist).
+        let clip = dir.join("clip.mp4");
+        if !clip.exists() {
+            let _ = std::process::Command::new("ffmpeg")
+                .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30", "-f", "lavfi", "-i", "sine=frequency=330", "-t", "6", "-pix_fmt", "yuv420p", "-shortest"])
+                .arg(&clip)
+                .status();
+        }
+        self.shared.touch();
+        self.st.tutorial = None;
+        self.st.role_dialog = false;
+        match what {
+            "add" => self.st.add_dialog = Some(dialogs::AddDialog::new(dialogs::AddKind::Media)),
+            "props" => {
+                self.st.selected_item = Some(media);
+                self.st.focus_tab = Some(Tab::Properties);
+            }
+            "transform" => self.st.transform_for = Some(rotated),
+            "multiview" => self.st.projectors.push(Projector::Multiview),
+            "wizard" => self.st.wizard = Some(wizard::Wizard::new()),
+            "filters" => self.st.filters_for = Some(rotated),
+            _ => {}
+        }
     }
 
     fn save(&mut self, force: bool) {
@@ -506,6 +592,14 @@ impl App {
                 ui.menu_button(egui::RichText::new("Hilfe").color(glass::dim()), |ui| {
                     if ui.button("Einführung").clicked() {
                         self.st.tutorial = Some(0);
+                        ui.close();
+                    }
+                    if ui.button("Automatische Konfiguration …").clicked() {
+                        self.st.wizard = Some(wizard::Wizard::new());
+                        ui.close();
+                    }
+                    if ui.button("Protokoll anzeigen").clicked() {
+                        self.st.show_log = true;
                         ui.close();
                     }
                     if ui.button("Tastenkürzel (F1)").clicked() {
@@ -788,6 +882,14 @@ impl App {
             A::ReplaySave => actions::save_replay(&s, &mut self.st),
             A::PauseRecord => actions::toggle_pause(&s, &mut self.st),
             A::EditTransform => self.st.transform_for = sel,
+            A::ToggleItem(id) => {
+                let mut p = s.project.write();
+                if let Some(it) = p.find_item_mut(id) {
+                    it.visible = !it.visible;
+                }
+                drop(p);
+                s.touch();
+            }
             A::Multiview => self.st.projectors.push(Projector::Multiview),
             A::CenterScreen => {
                 if let Some(id) = sel {
@@ -1064,6 +1166,7 @@ impl eframe::App for App {
         filters::show(&ctx, &self.shared, &mut self.st);
         transform::show(&ctx, &self.shared, &mut self.st);
         collections::show(&ctx, &self.shared, &mut self.st);
+        wizard::show(&ctx, &self.shared, &mut self.st);
         menus::rename_dialog(&ctx, &self.shared, &mut self.st);
         // Vorschaugrößen an den Compositor melden (größte angezeigte Größe gewinnt).
         let pw = if self.st.want_preview_w == 0 { 1280 } else { self.st.want_preview_w };

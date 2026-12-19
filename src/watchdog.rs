@@ -210,6 +210,12 @@ fn run(shared: Arc<Shared>) {
     let mut stream_retry_at: Option<Instant> = None;
     let mut stream_retries = 0u32;
     let mut rec_started_at: Option<Instant> = None;
+    // Szenenwechsel: wer hat gewechselt? Der Wächter selbst oder ein Mensch?
+    let mut last_active: Option<u64> = None;
+    let mut self_switch: Option<u64> = None;
+    // Automatisch umschalten erst, wenn die Signale der Szene seit dem Wechsel einmal da waren.
+    let mut armed = false;
+    let mut first_round = true;
 
     loop {
         std::thread::sleep(Duration::from_millis(250));
@@ -238,9 +244,22 @@ fn run(shared: Arc<Shared>) {
         let Some(active) = p.active_scene() else { continue };
         let mut lost: Vec<String> = vec![];
         let mut lost_keys = vec![];
+        if last_active != Some(active.id) {
+            let manual = self_switch != Some(active.id) && !first_round;
+            if manual {
+                // Von Hand gewechselt: Das hat Vorrang. Keine automatische Rückkehr mehr
+                // und kein sofortiges Zurückspringen, solange die Signale dort noch fehlen.
+                *shared.error_return.lock() = None;
+                shared.keep_alive.lock().clear();
+                shared.alerts.clear("auto-switch");
+            }
+            armed = false;
+            self_switch = None;
+            last_active = Some(active.id);
+        }
         // Auf dem Fehlerscreen die Signale der vorherigen Szene weiter überwachen.
-        // Nach einem Neustart auf dem Fehlerscreen: die erste normale Szene als Rückkehrziel nehmen.
-        if active.error_screen && shared.error_return.lock().is_none() {
+        // Nur nach einem Neustart auf dem Fehlerscreen: die erste normale Szene als Rückkehrziel nehmen.
+        if first_round && active.error_screen && shared.error_return.lock().is_none() {
             if let Some(normal) = p.scenes.iter().find(|s| !s.error_screen && s.items.iter().any(|i| is_live_kind(&i.kind))) {
                 *shared.error_return.lock() = Some(normal.id);
                 *shared.keep_alive.lock() = normal.items.iter().filter(|i| is_live_kind(&i.kind)).map(|i| i.kind.clone()).collect();
@@ -265,12 +284,19 @@ fn run(shared: Arc<Shared>) {
             }
         }
         shared.alerts.clear_prefix("signal:", &lost_keys);
+        first_round = false;
+        if lost.is_empty() && watched.id == active.id {
+            armed = true;
+        }
 
         // Automatisch auf den Fehlerscreen schalten.
         let error_idx = p.scenes.iter().position(|s| s.error_screen);
         if safety.signal_timeout_sec > 0.0 {
-            if !lost.is_empty() && !active.error_screen && watched.id == active.id {
+            if !lost.is_empty() && !active.error_screen && watched.id == active.id && armed {
                 if let Some(ei) = error_idx {
+                    self_switch = p.scenes.get(ei).map(|s| s.id);
+                    // Eigenen Wechsel sofort merken: ein Handwechsel danach ist dann erkennbar.
+                    last_active = self_switch;
                     let prev = active.id;
                     *shared.error_return.lock() = Some(prev);
                     // Quellen der vorherigen Szene weiterlaufen lassen, um die Rückkehr zu erkennen.
@@ -293,6 +319,8 @@ fn run(shared: Arc<Shared>) {
                         });
                         if all_ok {
                             if let Some(pi) = p.scenes.iter().position(|s| s.id == prev) {
+                                self_switch = Some(prev);
+                                last_active = Some(prev);
                                 shared.project.write().active = pi;
                                 shared.touch();
                             }
@@ -489,5 +517,95 @@ fn run(shared: Arc<Shared>) {
         } else {
             shared.alerts.clear("superquelle");
         }
+    }
+}
+
+#[cfg(test)]
+mod scene_switch_tests {
+    use super::*;
+    use crate::model::{Project, Scene};
+    use crate::shared::SourceSlot;
+
+    #[test]
+    fn manual_switch_wins_over_watchdog() {
+        let mut p = Project::default_project();
+        p.settings.safety.signal_timeout_sec = 0.6;
+        p.settings.safety.warn_sounds = false;
+        let a = p.new_id();
+        let mut sa = Scene::new(a, "Beamer".into());
+        let item = p.new_item("HDMI 1".into(), SourceKind::Network { host: "127.0.0.1".into(), feed: "HDMI 1".into(), code: String::new() });
+        let item_id = item.id;
+        sa.items.push(item);
+        let e = p.new_id();
+        let mut se = Scene::new(e, "Technischer Fehler".into());
+        se.error_screen = true;
+        p.scenes = vec![sa, se];
+        p.active = 0;
+        let shared = Shared::new(p);
+        let slot = Arc::new(SourceSlot::default());
+        shared.slots.lock().insert(item_id, slot.clone());
+        spawn(shared.clone());
+        let active = || shared.project.read().active;
+        // 1) Signal läuft, dann fällt es aus: automatisch auf den Fehlerscreen.
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(1500) {
+            slot.put(4, 4, vec![0; 64], false);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let t = Instant::now();
+        while active() != 1 && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(active(), 1, "bei Ausfall auf den Fehlerscreen");
+        // 2) Von Hand zurück auf die Szene ohne Signal: muss dort bleiben.
+        shared.project.write().active = 0;
+        shared.touch();
+        std::thread::sleep(Duration::from_secs(3));
+        assert_eq!(active(), 0, "Handwechsel darf nicht überstimmt werden");
+        // 3) Von Hand auf den Fehlerscreen, Signal ist wieder da: bleibt trotzdem dort.
+        shared.project.write().active = 1;
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(3) {
+            slot.put(4, 4, vec![0; 64], false);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(active(), 1, "selbst gewählter Fehlerscreen bleibt");
+    }
+
+    #[test]
+    fn auto_switch_and_return_still_work() {
+        let mut p = Project::default_project();
+        p.settings.safety.signal_timeout_sec = 0.6;
+        p.settings.safety.warn_sounds = false;
+        let a = p.new_id();
+        let mut sa = Scene::new(a, "Beamer".into());
+        let item = p.new_item("HDMI 2".into(), SourceKind::Network { host: "127.0.0.1".into(), feed: "HDMI 2".into(), code: String::new() });
+        let (item_id, key) = (item.id, item.kind.key());
+        sa.items.push(item);
+        let e = p.new_id();
+        let mut se = Scene::new(e, "Fehler".into());
+        se.error_screen = true;
+        p.scenes = vec![sa, se];
+        let shared = Shared::new(p);
+        let slot = Arc::new(SourceSlot::default());
+        shared.slots.lock().insert(item_id, slot.clone());
+        shared.keep_slots.lock().insert(key, slot.clone());
+        spawn(shared.clone());
+        let active = || shared.project.read().active;
+        let feed = |ms: u64| {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_millis(ms) {
+                slot.put(4, 4, vec![0; 64], false);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        feed(1500);
+        let t = Instant::now();
+        while active() != 1 && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(active(), 1, "Ausfall → Fehlerscreen");
+        feed(2000);
+        assert_eq!(active(), 0, "Signal wieder da → zurück");
     }
 }

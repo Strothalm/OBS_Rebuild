@@ -64,7 +64,8 @@ pub fn accent() -> Color32 {
 }
 /// Füllung der Glasflächen.
 pub fn glass_fill() -> Color32 {
-    if is_light() { Color32::from_rgba_unmultiplied(255, 255, 255, 200) } else { Color32::from_rgba_unmultiplied(20, 20, 23, 190) }
+    // Etwas durchsichtiger: das weiche Licht im Hintergrund scheint durch (Liquid Glass).
+    if is_light() { Color32::from_rgba_unmultiplied(255, 255, 255, 190) } else { Color32::from_rgba_unmultiplied(16, 17, 22, 168) }
 }
 
 pub fn with_alpha(c: Color32, a: u8) -> Color32 {
@@ -169,11 +170,29 @@ pub fn apply_theme(ctx: &egui::Context) {
     });
 }
 
-/// Hintergrund des Fensters: fast schwarz (bzw. hellgrau), ohne Effekte.
+/// Hintergrund des Fensters: tiefes Schwarz mit sehr weichem, farbigem Licht dahinter,
+/// damit die Glasflächen Tiefe bekommen (ruhig, keine Bewegung).
 pub fn background(painter: &egui::Painter, rect: Rect, translucent: bool, _t: f64) {
     let a = if translucent { 200 } else { 255 };
-    let c = if is_light() { Color32::from_rgba_unmultiplied(236, 236, 240, a) } else { Color32::from_rgba_unmultiplied(4, 4, 5, a) };
+    let light = is_light();
+    let c = if light { Color32::from_rgba_unmultiplied(234, 235, 240, a) } else { Color32::from_rgba_unmultiplied(3, 3, 5, a) };
     painter.rect_filled(rect, CornerRadius::ZERO, c);
+    if high_contrast() {
+        return;
+    }
+    // Lichtflecken: Blau oben links, Violett rechts, Petrol unten (sehr gedämpft).
+    let (w, h) = (rect.width(), rect.height());
+    let blobs: [(f32, f32, f32, [u8; 3], u8); 4] = if light {
+        [(0.15, 0.1, 0.55, [120, 160, 255], 60), (0.9, 0.3, 0.5, [190, 140, 255], 45), (0.4, 1.0, 0.6, [120, 220, 210], 40), (0.7, 0.75, 0.35, [255, 190, 150], 25)]
+    } else {
+        [(0.12, 0.05, 0.6, [40, 80, 200], 46), (0.92, 0.35, 0.5, [110, 50, 180], 34), (0.38, 1.05, 0.65, [10, 110, 120], 30), (0.7, 0.7, 0.35, [160, 40, 90], 14)]
+    };
+    for (fx, fy, fr, col, alpha) in blobs {
+        let r = w.max(h) * fr;
+        let center = Pos2::new(rect.left() + w * fx, rect.top() + h * fy);
+        let circle = Rect::from_center_size(center, Vec2::splat(r));
+        painter.add(RectShape::filled(circle, CornerRadius::same(255), Color32::from_rgba_unmultiplied(col[0], col[1], col[2], alpha)).with_blur_width(r * 0.9));
+    }
 }
 
 /// Glasfläche mit Schatten, Verlauf, Rand und Lichtkante oben.
@@ -194,7 +213,7 @@ pub fn rim(painter: &egui::Painter, rect: Rect, radius: u8) {
     if is_light() {
         return;
     }
-    for (frac, a) in [(0.10f32, 30u8), (0.25, 14)] {
+    for (frac, a) in [(0.06f32, 46u8), (0.16, 22), (0.32, 10)] {
         let clip = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.min.y + rect.height() * frac));
         painter.with_clip_rect(clip.intersect(painter.clip_rect())).rect_stroke(rect, cr, Stroke::new(1.0, fg(a)), StrokeKind::Inside);
     }
@@ -215,8 +234,18 @@ pub fn button(ui: &mut Ui, tex: &Textures, label: &str, tint: Option<Color32>, a
             (None, true) => fg(40),
         };
         let r = (rect.height() / 2.0) as u8;
+        // Weicher Schein beim Überfahren bzw. bei farbigen, aktiven Knöpfen.
+        if !reduce_motion() && (hov || (active && tint.is_some())) {
+            let glow = tint.filter(|_| active).unwrap_or_else(accent);
+            p.add(RectShape::filled(rect.expand(1.0), CornerRadius::same(r), with_alpha(glow, if active { 70 } else { 38 })).with_blur_width(14.0));
+        }
         p.rect_filled(rect, CornerRadius::same(r), base);
         p.add(RectShape::filled(rect, CornerRadius::same(r), Color32::WHITE).with_texture(tex.sheen.id(), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))));
+        // Glanzlicht in der oberen Hälfte (wie gewölbtes Glas).
+        if !is_light() {
+            let hl = Rect::from_min_max(rect.min + Vec2::new(rect.height() * 0.35, 2.0), Pos2::new(rect.max.x - rect.height() * 0.35, rect.center().y));
+            p.rect_filled(hl, CornerRadius::same((hl.height() / 2.0) as u8), Color32::from_white_alpha(if hov { 14 } else { 9 }));
+        }
         rim(p, rect, r);
         let pos = rect.center() - galley.size() / 2.0;
         let col = if active && tint.is_some() { Color32::WHITE } else { text() };
@@ -245,6 +274,9 @@ fn round_button(ui: &mut Ui, g: Glyph, active: bool, tint: Color32, hint: &str) 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let bg = if active { with_alpha(tint, 90) } else if resp.hovered() { fg(30) } else { fg(12) };
+        if (active || resp.hovered()) && !reduce_motion() {
+            p.add(RectShape::filled(rect, CornerRadius::same(13), with_alpha(if active { tint } else { accent() }, if active { 60 } else { 30 })).with_blur_width(10.0));
+        }
         p.rect_filled(rect, CornerRadius::same(13), bg);
         rim(p, rect, 13);
         let col = if active || resp.hovered() { Color32::WHITE } else { dim() };
@@ -269,6 +301,9 @@ pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let bg = lerp_color(fg(26), accent(), t);
+        if t > 0.05 && !reduce_motion() {
+            p.add(RectShape::filled(rect, CornerRadius::same(10), with_alpha(accent(), (60.0 * t) as u8)).with_blur_width(10.0));
+        }
         p.rect_filled(rect, CornerRadius::same(10), bg);
         rim(p, rect, 10);
         let x = lerp(rect.left() + 10.0, rect.right() - 10.0, t);

@@ -827,6 +827,28 @@ pub struct Fx {
     pub limiter: LimiterCfg,
     #[serde(default)]
     pub expander: ExpanderCfg,
+    /// Ducking: leiser werden, solange eine andere Spur (z. B. Mikrofon) laut ist.
+    #[serde(default)]
+    pub duck: DuckCfg,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DuckCfg {
+    pub enabled: bool,
+    /// Spur, die das Absenken auslöst.
+    pub source: Option<u64>,
+    pub threshold_db: f32,
+    /// Um so viel dB absenken.
+    pub amount_db: f32,
+    pub attack_ms: f32,
+    pub release_ms: f32,
+}
+
+impl Default for DuckCfg {
+    fn default() -> Self {
+        Self { enabled: false, source: None, threshold_db: -35.0, amount_db: -15.0, attack_ms: 30.0, release_ms: 600.0 }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -881,6 +903,7 @@ impl Default for Fx {
             invert: false,
             limiter: LimiterCfg::default(),
             expander: ExpanderCfg::default(),
+            duck: DuckCfg::default(),
         }
     }
 }
