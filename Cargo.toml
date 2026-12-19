@@ -25,6 +25,7 @@ base64 = "0.22"
 jpeg-encoder = { version = "0.7", features = ["simd"] }
 zune-jpeg = "0.5"
 fs4 = "1"
+if-addrs = "0.13"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [target.'cfg(windows)'.dependencies]

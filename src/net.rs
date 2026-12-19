@@ -84,17 +84,43 @@ pub fn spawn(shared: Arc<Shared>) -> Arc<Net> {
     net
 }
 
-/// Eigene IP-Adressen im lokalen Netz (für die Anzeige beim Gastgeber).
+/// Eigene IPv4-Adressen aller Netzwerkkarten (LAN, WLAN, USB-Adapter), ohne Loopback.
 pub fn local_ips() -> Vec<String> {
-    let mut v = Vec::new();
-    // Verbindet nur einen UDP-Socket, ohne etwas zu senden, um die ausgehende Adresse zu erfahren.
-    if let Ok(s) = std::net::UdpSocket::bind("0.0.0.0:0") {
-        if s.connect("192.0.2.1:9").is_ok() {
-            if let Ok(a) = s.local_addr() {
-                v.push(a.ip().to_string());
-            }
-        }
-    }
+    let mut v: Vec<String> = if_addrs::get_if_addrs()
+        .map(|l| {
+            l.into_iter()
+                .filter(|i| !i.is_loopback())
+                .filter_map(|i| match i.addr {
+                    if_addrs::IfAddr::V4(a) => Some(format!("{} ({})", a.ip, i.name)),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Broadcast-Adressen aller IPv4-Netzwerkkarten (für die automatische Suche).
+pub fn broadcast_addrs() -> Vec<std::net::Ipv4Addr> {
+    let mut v: Vec<std::net::Ipv4Addr> = if_addrs::get_if_addrs()
+        .map(|l| {
+            l.into_iter()
+                .filter(|i| !i.is_loopback())
+                .filter_map(|i| match i.addr {
+                    if_addrs::IfAddr::V4(a) => Some(a.broadcast.unwrap_or_else(|| {
+                        let ip = u32::from(a.ip);
+                        let mask = u32::from(a.netmask);
+                        std::net::Ipv4Addr::from(ip | !mask)
+                    })),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    v.push(std::net::Ipv4Addr::BROADCAST);
+    v.sort();
+    v.dedup();
     v
 }
 

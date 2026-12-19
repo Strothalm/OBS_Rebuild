@@ -236,7 +236,10 @@ fn server_loop(shared: Arc<Shared>) {
                 let needs_code = !shared.project.read().settings.feeds.code.trim().is_empty();
                 let b = Beacon { app: MAGIC.into(), name: name.clone(), port, feeds: Feeds::catalog(&shared), needs_code };
                 if let Ok(json) = serde_json::to_vec(&b) {
-                    let _ = s.send_to(&json, ("255.255.255.255", DISCOVERY_PORT));
+                    // An jede Netzwerkkarte einzeln senden (wichtig bei Direktkabel + WLAN gleichzeitig).
+                    for addr in crate::net::broadcast_addrs() {
+                        let _ = s.send_to(&json, (addr, DISCOVERY_PORT));
+                    }
                 }
             }
         }

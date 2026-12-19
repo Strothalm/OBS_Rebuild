@@ -1491,7 +1491,9 @@ fn collab(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                     for ip in &v.local_ips {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Adresse").color(glass::dim()));
-                            ui.label(RichText::new(format!("{ip}:{}", v.port)).monospace());
+                            let (addr, nic) = ip.split_once(' ').unwrap_or((ip.as_str(), ""));
+                            ui.label(RichText::new(format!("{addr}:{}", v.port)).monospace());
+                            ui.label(RichText::new(nic).size(11.0).color(glass::dim()));
                         });
                     }
                     ui.horizontal(|ui| {

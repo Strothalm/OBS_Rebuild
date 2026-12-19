@@ -523,11 +523,13 @@ fn superquelle(ui: &mut egui::Ui, s: &Arc<Shared>, st: &mut UiState) {
     ui.horizontal(|ui| {
         glass::toggle(ui, &mut cfg.enabled);
         ui.label(RichText::new(if cfg.enabled { "Superquelle sendet" } else { "Superquelle aus" }).strong());
-        if running {
-            let ips = crate::net::local_ips();
-            ui.label(RichText::new(format!("· erreichbar unter {}:{}", ips.first().cloned().unwrap_or_else(|| "?".into()), cfg.port)).color(glass::OK));
-        }
     });
+    if running {
+        for ip in crate::net::local_ips() {
+            let (addr, nic) = ip.split_once(' ').unwrap_or((ip.as_str(), ""));
+            ui.label(RichText::new(format!("Erreichbar unter {addr}:{}  {nic}", cfg.port)).color(glass::OK).size(12.0));
+        }
+    }
     if let Some(e) = s.feeds.server_error.lock().clone() {
         ui.label(RichText::new(e).color(glass::WARN));
     }

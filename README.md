@@ -1,6 +1,6 @@
-# Klarsicht
+# mlgrt-Broadcast
 
-Schlankes Studio zum Aufnehmen und Streamen für Windows, geschrieben in Rust.
+Studio für die Schülerzeitung mit Superquelle (mehrere Laptops per LAN). Schlankes Studio zum Aufnehmen und Streamen für Windows, geschrieben in Rust.
 Schlichtes Liquid-Glass-Design, standardmäßig schwarz, umschaltbar auf hell.
 
 ![Hauptfenster](docs/hauptfenster.png)
@@ -70,7 +70,7 @@ Schlichtes Liquid-Glass-Design, standardmäßig schwarz, umschaltbar auf hell.
 
 ## Starten
 
-[`release/Klarsicht.exe`](release/Klarsicht.exe) herunterladen und starten, eine Installation ist nicht
+[`release/mlgrt-Broadcast v4.exe`](release/) herunterladen und starten, eine Installation ist nicht
 nötig. Für den Livestream muss `ffmpeg.exe` neben `Klarsicht.exe` liegen, oder du trägst den Pfad in den
 Einstellungen ein. Aufnahmen funktionieren auch ohne ffmpeg.
 
