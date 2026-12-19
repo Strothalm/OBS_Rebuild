@@ -37,6 +37,10 @@ const PAGES: [(Page, &str, Icon); 9] = [
     (Page::Advanced, "Erweitert", Icon::Wrench),
 ];
 
+pub fn page_by_index(i: usize) -> Page {
+    PAGES.get(i).map(|p| p.0).unwrap_or_default()
+}
+
 #[derive(Default)]
 pub struct SettingsUi {
     pub page: Page,
@@ -142,11 +146,16 @@ pub fn show(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
         let o = s.outputs.lock();
         o.rec.is_some() || o.stream.is_some()
     };
+    let sr = ctx.content_rect();
+    // Passt sich an kleine Fenster an, wird aber nie größer als nötig.
+    let win_w = (sr.width() - 40.0).clamp(440.0, 1040.0);
+    let win_h = (sr.height() - 90.0).clamp(300.0, 700.0);
+    let nav_w = if win_w < 720.0 { 136.0 } else { 180.0 };
     egui::Window::new(RichText::new("Einstellungen").strong())
         .collapsible(false)
-        .resizable(true)
-        .default_size([980.0, 680.0])
-        .min_size([760.0, 480.0])
+        .resizable(false)
+        // Feste Größe: das Fenster springt beim Wechseln der Kategorie nicht mehr in der Breite.
+        .fixed_size([win_w, win_h])
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .frame(
             egui::Frame::window(&egui::Style::default())
@@ -156,15 +165,19 @@ pub fn show(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
                 .inner_margin(14),
         )
         .show(ctx, |ui| {
-            let total_h = ui.available_height().max(420.0);
+            ui.set_width(win_w);
+            let total_h = win_h;
             ui.horizontal_top(|ui| {
                 // --- Kategorien
                 egui::Frame::new().fill(glass::fg(6)).corner_radius(10).inner_margin(6.0).show(ui, |ui| {
-                    ui.set_width(180.0);
+                    ui.set_width(nav_w);
                     ui.set_min_height(total_h - 60.0);
+                    // Wichtig: senkrecht anordnen (der umgebende Bereich ist waagerecht).
+                    ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
                     for (page, label, icon) in PAGES {
                         let sel = ui_state.page == page;
-                        let (r, resp) = ui.allocate_exact_size(Vec2::new(180.0, 32.0), Sense::click());
+                        let (r, resp) = ui.allocate_exact_size(Vec2::new(nav_w, 32.0), Sense::click());
                         let p = ui.painter();
                         if sel {
                             p.rect_filled(r, CornerRadius::same(8), glass::accent());
@@ -173,17 +186,20 @@ pub fn show(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
                         }
                         let col = if sel { egui::Color32::WHITE } else { glass::text() };
                         icons::paint(p, egui::Rect::from_center_size(r.left_center() + Vec2::new(18.0, 0.0), Vec2::splat(16.0)), icon, col);
-                        p.text(r.left_center() + Vec2::new(36.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(13.5), col);
+                        p.text(r.left_center() + Vec2::new(36.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(if nav_w < 150.0 { 12.0 } else { 13.5 }), col);
                         if resp.clicked() {
                             ui_state.page = page;
                             ui_state.capture = None;
                         }
                     }
+                    });
                 });
                 ui.add_space(8.0);
                 // --- Inhalt
                 ui.vertical(|ui| {
-                    egui::ScrollArea::vertical().max_height(total_h - 60.0).auto_shrink([false, false]).show(ui, |ui| {
+                    let content_w = win_w - nav_w - 12.0 - 8.0 - 4.0;
+                    ui.set_width(content_w);
+                    egui::ScrollArea::both().max_height(total_h - 60.0).max_width(content_w).auto_shrink([false, false]).show(ui, |ui| {
                         match ui_state.page {
                             Page::General => {
                                 if general(ui, &mut set) {

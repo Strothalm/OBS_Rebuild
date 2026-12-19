@@ -88,7 +88,9 @@ impl TabViewer for Viewer<'_> {
             Tab::Properties => properties(ui, self.s, self.st),
             Tab::Mixer => mixer(ui, self.s, self.st),
             Tab::Effects => effects(ui, self.s, self.st),
-            Tab::Controls => controls(ui, self.s, self.st),
+            Tab::Controls => {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| controls(ui, self.s, self.st));
+            }
             Tab::Stats => stats(ui, self.s),
             Tab::Collab => collab(ui, self.s, self.st),
             Tab::OnAir => super::on_air::show(ui, self.s, self.st),
@@ -434,6 +436,23 @@ fn row(ui: &mut Ui, selected: bool, height: f32) -> (Rect, egui::Response) {
     (rect, resp)
 }
 
+/// Kleine Plakette rechtsbündig bei `right`; gibt die linke Kante zurück.
+fn badge(p: &egui::Painter, right: f32, cy: f32, text: &str, fill: Color32) -> f32 {
+    let dark = Color32::from_rgb(14, 18, 14);
+    let g = p.layout_no_wrap(text.into(), FontId::proportional(10.5), dark);
+    let r = Rect::from_min_size(Pos2::new(right - g.size().x - 10.0, cy - g.size().y / 2.0 - 2.0), g.size() + Vec2::new(10.0, 4.0));
+    p.rect_filled(r, CornerRadius::same(5), fill);
+    p.galley(r.min + Vec2::new(5.0, 2.0), g, dark);
+    r.left()
+}
+
+/// Einzeilig, bei Platzmangel mit „…“ gekürzt.
+pub(crate) fn truncated(p: &egui::Painter, text: &str, font: FontId, color: Color32, max_w: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping { max_width: max_w, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    p.layout_job(job)
+}
+
 fn tag_bar(p: &egui::Painter, rect: Rect, c: Option<[u8; 3]>) {
     if let Some(c) = c {
         let r = Rect::from_min_size(rect.min + Vec2::new(2.0, 6.0), Vec2::new(3.0, rect.height() - 12.0));
@@ -453,24 +472,29 @@ fn scenes(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
             let (rect, resp) = row(ui, i == active, 34.0);
             let p = ui.painter();
             tag_bar(p, rect, sc.color_tag);
-            p.text(Pos2::new(rect.left() + 14.0, rect.center().y), Align2::LEFT_CENTER, &sc.name, FontId::proportional(13.5), glass::text());
             let mut x = rect.right() - 10.0;
-            if i < 9 {
+            if i < 9 && rect.width() >= 200.0 {
                 let k = st.key_label(crate::hotkeys::Action::LiveScene(i as u8));
                 if !k.is_empty() {
                     let g = p.text(Pos2::new(x, rect.center().y), Align2::RIGHT_CENTER, k, FontId::proportional(10.5), glass::dim());
                     x = g.left() - 8.0;
                 }
             }
+            // Kennzeichen als kleine Plaketten mit dunkler Schrift (gut lesbar, auch auf der Markierung).
+            let narrow = rect.width() < 230.0;
             if sc.error_screen {
-                let g = p.text(Pos2::new(x, rect.center().y), Align2::RIGHT_CENTER, "Fehlerscreen", FontId::proportional(10.5), glass::WARN);
-                x = g.left() - 8.0;
+                x = badge(p, x, rect.center().y, if narrow { "Fehler" } else { "Fehlerscreen" }, glass::WARN) - 6.0;
             }
             if Some(sc.id) == studio {
-                p.text(Pos2::new(x, rect.center().y), Align2::RIGHT_CENTER, "Vorschau", FontId::proportional(10.5), glass::OK);
+                x = badge(p, x, rect.center().y, "Vorschau", glass::OK) - 6.0;
             } else if sc.transition_override.is_some() {
                 icons::paint(p, Rect::from_center_size(Pos2::new(x - 7.0, rect.center().y), Vec2::splat(13.0)), Icon::Transition, glass::dim());
+                x -= 20.0;
             }
+            // Name zuletzt und auf den freien Platz gekürzt: nichts läuft mehr ineinander.
+            let name_left = rect.left() + 14.0;
+            let galley = truncated(p, &sc.name, FontId::proportional(13.5), glass::text(), (x - name_left - 4.0).max(10.0));
+            p.galley(Pos2::new(name_left, rect.center().y - galley.size().y / 2.0), galley, glass::text());
             if resp.clicked() {
                 set_active = Some(i);
             }
@@ -591,7 +615,7 @@ fn sources(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                     let arrow = Rect::from_center_size(Pos2::new(rect.left() + 11.0, rect.center().y), Vec2::splat(12.0));
                     icons::paint(p, arrow, if g.collapsed { Icon::ChevronRight } else { Icon::Chevron }, glass::dim());
                     icons::paint(p, Rect::from_center_size(Pos2::new(rect.left() + 30.0, rect.center().y), Vec2::splat(16.0)), Icon::Group, glass::OK);
-                    p.text(Pos2::new(rect.left() + 46.0, rect.center().y), Align2::LEFT_CENTER, &g.name, FontId::proportional(13.0), col);
+                    { let gl = truncated(p, &g.name, FontId::proportional(13.0), col, (rect.width() - 46.0 - 62.0).max(10.0)); p.galley(Pos2::new(rect.left() + 46.0, rect.center().y - gl.size().y / 2.0), gl, col); }
                     let eye = Rect::from_center_size(Pos2::new(rect.right() - 18.0, rect.center().y), Vec2::splat(22.0));
                     let lock = Rect::from_center_size(Pos2::new(rect.right() - 44.0, rect.center().y), Vec2::splat(22.0));
                     icons::paint(p, eye.shrink(3.0), if g.visible { Icon::Eye } else { Icon::EyeOff }, col);
@@ -624,13 +648,13 @@ fn sources(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                     let visible = scene.item_visible(it);
                     let col = if visible { glass::text() } else { glass::dim() };
                     icons::paint(p, Rect::from_center_size(Pos2::new(rect.left() + 17.0 + indent, rect.center().y), Vec2::splat(16.0)), icons::for_kind(&it.kind), glass::accent());
-                    p.text(Pos2::new(rect.left() + 32.0 + indent, rect.center().y - 6.0), Align2::LEFT_CENTER, &it.name, FontId::proportional(13.0), col);
+                    { let gl = truncated(p, &it.name, FontId::proportional(13.0), col, (rect.width() - 32.0 - indent - 62.0).max(10.0)); p.galley(Pos2::new(rect.left() + 32.0 + indent, rect.center().y - 6.0 - gl.size().y / 2.0), gl, col); }
                     let status = s.slot_status(it.id);
                     let mut sub = if status.is_empty() { it.kind.type_name().to_string() } else { status };
                     if !it.filters.is_empty() {
                         sub.push_str(&format!(" · {} Filter", it.filters.len()));
                     }
-                    p.text(Pos2::new(rect.left() + 32.0 + indent, rect.center().y + 8.0), Align2::LEFT_CENTER, sub, FontId::proportional(10.5), glass::dim());
+                    { let gl = truncated(p, &sub, FontId::proportional(10.5), glass::dim(), (rect.width() - 32.0 - indent - 62.0).max(10.0)); p.galley(Pos2::new(rect.left() + 32.0 + indent, rect.center().y + 8.0 - gl.size().y / 2.0), gl, glass::dim()); }
                     let eye = Rect::from_center_size(Pos2::new(rect.right() - 18.0, rect.center().y), Vec2::splat(22.0));
                     let lock = Rect::from_center_size(Pos2::new(rect.right() - 44.0, rect.center().y), Vec2::splat(22.0));
                     icons::paint(p, eye.shrink(3.0), if it.visible { Icon::Eye } else { Icon::EyeOff }, col);
@@ -1569,9 +1593,10 @@ fn transitions(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
             let p = ui.painter();
             let is_cur = t.id == current;
             icons::paint(p, Rect::from_center_size(Pos2::new(rect.left() + 14.0, rect.center().y), Vec2::splat(14.0)), if is_cur { Icon::Check } else { Icon::Transition }, if is_cur { glass::OK } else { glass::dim() });
-            p.text(Pos2::new(rect.left() + 30.0, rect.center().y), Align2::LEFT_CENTER, &t.name, FontId::proportional(13.0), glass::text());
             let info = if t.kind == TransitionKind::Cut { "sofort".to_string() } else { format!("{} ms", t.duration_ms) };
-            p.text(Pos2::new(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, info, FontId::proportional(11.0), glass::dim());
+            let ig = p.text(Pos2::new(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, info, FontId::proportional(11.0), glass::dim());
+            let gl = truncated(p, &t.name, FontId::proportional(13.0), glass::text(), (ig.left() - rect.left() - 38.0).max(10.0));
+            p.galley(Pos2::new(rect.left() + 30.0, rect.center().y - gl.size().y / 2.0), gl, glass::text());
             if resp.clicked() {
                 st.selected_transition_edit = Some(t.id);
             }

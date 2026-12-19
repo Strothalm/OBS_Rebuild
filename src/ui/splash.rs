@@ -7,7 +7,7 @@ use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub const VERSION: &str = "5.0";
+pub const VERSION: &str = "5.1";
 pub const SCHOOL: &str = "Gymnasium Bersenbrück";
 const RED: Color32 = Color32::from_rgb(214, 38, 52);
 /// Größe des Ladefensters und Mindestanzeigedauer.

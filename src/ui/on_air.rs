@@ -294,10 +294,12 @@ pub fn show(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                     if is_live || is_prev {
                         let tag = if is_live { "LIVE" } else { "VORSCHAU" };
                         let c = if is_live { if on_air { glass::REC } else { Color32::from_rgb(48, 48, 54) } } else { glass::OK };
-                        let g = p.layout_no_wrap(tag.into(), FontId::proportional(10.5), Color32::WHITE);
+                        // Auf hellem Grün ist weiße Schrift kaum lesbar: dort dunkle Schrift.
+                        let tc = if is_live { Color32::WHITE } else { Color32::from_rgb(8, 28, 16) };
+                        let g = p.layout_no_wrap(tag.into(), FontId::proportional(10.5), tc);
                         let tr = Rect::from_min_size(img.min + Vec2::new(8.0, 8.0), g.size() + Vec2::new(12.0, 6.0));
                         p.rect_filled(tr, CornerRadius::same(5), c);
-                        p.galley(tr.min + Vec2::new(6.0, 3.0), g, Color32::WHITE);
+                        p.galley(tr.min + Vec2::new(6.0, 3.0), g, tc);
                     }
                     if i < 9 {
                         p.text(img.right_top() + Vec2::new(-10.0, 10.0), Align2::RIGHT_TOP, format!("{}", i + 1), FontId::proportional(13.0), Color32::from_white_alpha(200));

@@ -31,8 +31,19 @@ impl Default for SourceSlot {
     }
 }
 
+/// Quellen ohne Transparenz: Alphakanal fest auf 255. Windows-Bildschirm- und Fensteraufnahmen
+/// liefern dort oft 0 – dann wirkt das Bild in der Vorschau blass bzw. dunkel und anders als das Original.
+pub fn opaque(data: &mut [u8]) {
+    for px in data.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+}
+
 impl SourceSlot {
-    pub fn put(&self, w: u32, h: u32, data: Vec<u8>, has_alpha: bool) {
+    pub fn put(&self, w: u32, h: u32, mut data: Vec<u8>, has_alpha: bool) {
+        if !has_alpha {
+            opaque(&mut data);
+        }
         let mut f = self.frame.lock();
         let seq = f.as_ref().map(|f| f.seq + 1).unwrap_or(1);
         *f = Some(FrameBuf { w, h, data, seq, has_alpha });
@@ -46,6 +57,9 @@ impl SourceSlot {
         match f.as_mut() {
             Some(fb) => {
                 fill(&mut fb.data);
+                if !has_alpha {
+                    opaque(&mut fb.data);
+                }
                 fb.w = w;
                 fb.h = h;
                 fb.seq += 1;
@@ -54,6 +68,9 @@ impl SourceSlot {
             None => {
                 let mut data = Vec::new();
                 fill(&mut data);
+                if !has_alpha {
+                    opaque(&mut data);
+                }
                 *f = Some(FrameBuf { w, h, data, seq: 1, has_alpha });
             }
         }

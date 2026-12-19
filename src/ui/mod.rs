@@ -242,6 +242,8 @@ impl App {
         if let Some(id) = selected_track {
             shared.audio.lock().spectrum_track = id;
         }
+        // Nur für Screenshots: Einstellungen mit bestimmter Seite öffnen.
+        let open_settings = std::env::var("MLGRT_SETTINGS").ok().and_then(|v| v.parse::<usize>().ok());
         if std::env::var("KLARSICHT_DEMO").is_ok() {
             // Für Vorführungen: zweite Szene in die Vorschau legen.
             *shared.studio_scene.lock() = shared.project.read().scenes.get(1).map(|s| s.id);
@@ -254,7 +256,7 @@ impl App {
         };
         let hide_tutorial = shared.project.read().settings.hide_tutorial
             || (std::env::var("KLARSICHT_DEMO").is_ok() && std::env::var("KLARSICHT_TUTORIAL").is_err());
-        Self {
+        let mut me = Self {
             st: UiState {
                 tex: Textures::new(&cc.egui_ctx),
                 preview_tex: None,
@@ -328,7 +330,14 @@ impl App {
             saved_rev: rev,
             last_save: Instant::now(),
             layout_dirty_at: None,
+        };
+        if let Some(page) = open_settings {
+            me.st.settings = Some(me.shared.project.read().settings.clone());
+            me.st.settings_ui.page = settings::page_by_index(page);
+            me.st.tutorial = None;
+            me.st.role_dialog = false;
         }
+        me
     }
 
     fn save(&mut self, force: bool) {
@@ -443,10 +452,15 @@ impl App {
                 }
 
                 // Mitte: aktive Szene und Status.
-                let mid = rect.center().x;
+                // Nur im freien Platz zwischen Menü und Fensterknöpfen, damit nichts übereinanderliegt.
+                let left_end = ui.min_rect().right() + 12.0;
+                let right_start = rect.right() - if self.st.show_ram { 250.0 } else { 150.0 };
+                let room = right_start - left_end;
+                let pill_w = 260.0f32.min(room);
+                let mid = rect.center().x.clamp(left_end + pill_w / 2.0, (right_start - pill_w / 2.0).max(left_end + pill_w / 2.0));
                 let painter = ui.painter();
-                let pill_w = 260.0;
-                let pill = Rect::from_center_size(Pos2::new(mid, rect.center().y), Vec2::new(pill_w, 26.0));
+                let pill = Rect::from_center_size(Pos2::new(mid, rect.center().y), Vec2::new(pill_w.max(0.0), 26.0));
+                if pill_w >= 110.0 {
                 painter.rect_filled(pill, CornerRadius::same(13), glass::fg(12));
                 glass::rim(painter, pill, 13);
                 let mut x = pill.left() + 14.0;
@@ -461,7 +475,12 @@ impl App {
                     painter.circle_filled(Pos2::new(x + 4.0, pill.center().y), 4.5, glass::LIVE);
                     painter.text(Pos2::new(x + 13.0, pill.center().y), Align2::LEFT_CENTER, "LIVE", FontId::proportional(11.5), glass::LIVE);
                 }
-                painter.text(pill.center() + Vec2::new(if rec || live { 30.0 } else { 0.0 }, 0.0), Align2::CENTER_CENTER, &scene, FontId::proportional(13.0), glass::text());
+                let badges = if rec && live { 92.0 } else if rec || live { 46.0 } else { 0.0 };
+                let name_w = (pill_w - badges - 28.0).max(20.0);
+                let g = panels::truncated(painter, &scene, FontId::proportional(13.0), glass::text(), name_w);
+                let cx = pill.left() + 14.0 + badges + (pill_w - 28.0 - badges) / 2.0;
+                painter.galley(Pos2::new(cx - g.size().x / 2.0, pill.center().y - g.size().y / 2.0), g, glass::text());
+                }
                 if rec || live {
                     ctx.request_repaint_after(Duration::from_millis(50));
                 }
