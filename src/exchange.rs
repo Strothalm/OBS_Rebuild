@@ -265,6 +265,7 @@ pub fn to_obs(p: &Project, name: &str) -> Value {
                         SourceKind::AudioIn { device, .. } => ("wasapi_input_capture", "wasapi_input_capture", json!({ "device_id": device.clone().unwrap_or_else(|| "default".into()) })),
                         SourceKind::AudioOut { device, .. } => ("wasapi_output_capture", "wasapi_output_capture", json!({ "device_id": device.clone().unwrap_or_else(|| "default".into()) })),
                         SourceKind::SceneRef { .. } => ("scene", "scene", json!({})),
+                        SourceKind::AppAudio { exe, .. } => ("wasapi_process_output_capture", "wasapi_process_output_capture", json!({ "window": format!("::{exe}"), "priority": 2 })),
                         SourceKind::Color { color } => (
                             "color_source",
                             "color_source_v3",
@@ -362,7 +363,7 @@ pub fn to_obs(p: &Project, name: &str) -> Value {
                 }
                 (format!("AuxAudioDevice{aux}"), "wasapi_input_capture", device.clone())
             }
-            TrackKind::Network { .. } | TrackKind::Media { .. } => continue,
+            TrackKind::Network { .. } | TrackKind::Media { .. } | TrackKind::App { .. } => continue,
         };
         // Audioquellen einer Szene stecken dort bereits als Quelle.
         if t.source_uid.is_some() {

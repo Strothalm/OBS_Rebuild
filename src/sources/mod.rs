@@ -127,7 +127,7 @@ fn start(kind: &SourceKind, slot: Arc<SourceSlot>) -> Option<Box<dyn FnOnce() + 
             None
         }
         SourceKind::Network { host, feed, code } => Some(crate::feeds::start_video(host, feed, code, slot)),
-        SourceKind::Color { .. } | SourceKind::SceneRef { .. } | SourceKind::AudioIn { .. } | SourceKind::AudioOut { .. } => None,
+        SourceKind::Color { .. } | SourceKind::SceneRef { .. } | SourceKind::AudioIn { .. } | SourceKind::AudioOut { .. } | SourceKind::AppAudio { .. } => None,
     }
 }
 

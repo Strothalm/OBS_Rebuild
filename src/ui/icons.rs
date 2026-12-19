@@ -339,6 +339,7 @@ pub fn for_kind(kind: &crate::model::SourceKind) -> Icon {
         K::Browser(_) => Icon::Globe,
         K::AudioIn { .. } => Icon::Mic,
         K::AudioOut { .. } => Icon::Speaker,
+        K::AppAudio { .. } => Icon::Window,
     }
 }
 

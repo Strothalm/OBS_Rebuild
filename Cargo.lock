@@ -1973,7 +1973,7 @@ dependencies = [
 
 [[package]]
 name = "mlgrt-broadcast"
-version = "6.0.0"
+version = "6.1.0"
 dependencies = [
  "ab_glyph",
  "base64",
@@ -1999,7 +1999,9 @@ dependencies = [
  "serde_json",
  "ttf-parser",
  "window-vibrancy",
+ "windows",
  "windows-capture",
+ "windows-core",
  "windows-sys 0.59.0",
  "zune-jpeg",
 ]

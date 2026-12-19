@@ -526,6 +526,20 @@ pub fn kind_properties(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState, kind: &mu
             });
             ui.label(RichText::new("Benutzt Microsoft Edge im App-Modus. Durchsichtige Hintergründe werden schwarz. Ton der Seite landet im Desktop-Audio. Bleibt das Bild schwarz: „unsichtbar“ ausschalten.").size(10.5).color(glass::dim()));
         }
+        SourceKind::AppAudio { exe, .. } => {
+            grid(ui, "app-src", |ui| {
+                ui.label("Programm");
+                egui::ComboBox::from_id_salt("app-pick").selected_text(if exe.is_empty() { "wählen …".to_string() } else { exe.clone() }).width(240.0).show_ui(ui, |ui| {
+                    for p in crate::audio::app_capture::list_programs() {
+                        if ui.selectable_label(exe.eq_ignore_ascii_case(&p), &p).clicked() {
+                            *exe = p;
+                        }
+                    }
+                });
+                ui.end_row();
+            });
+            ui.label(RichText::new("Nimmt nur den Ton dieses Programms auf (z. B. Discord, Spiel, Browser). Braucht Windows 11. Das Programm muss nicht im Vordergrund sein. Nur hörbar, solange die Szene live ist.").size(10.5).color(glass::dim()));
+        }
         SourceKind::AudioIn { .. } | SourceKind::AudioOut { .. } => {
             let input = matches!(kind, SourceKind::AudioIn { .. });
             let device = match kind {

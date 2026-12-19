@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum AddKind {
+    AppAudio,
     AudioOut,
     AudioIn,
     Image,
@@ -31,6 +32,7 @@ pub enum AddKind {
 
 /// Wie in OBS alphabetisch; eigene Zusätze am Ende.
 pub const ADD_KINDS: &[(&str, AddKind)] = &[
+    ("Anwendungs-Audio (z. B. Discord)", AddKind::AppAudio),
     ("Audioausgabeaufnahme", AddKind::AudioOut),
     ("Audioeingabeaufnahme", AddKind::AudioIn),
     ("Bild", AddKind::Image),
@@ -53,6 +55,7 @@ pub const ADD_KINDS: &[(&str, AddKind)] = &[
 impl AddKind {
     pub fn default_name(&self) -> &'static str {
         match self {
+            AddKind::AppAudio => "Anwendungs-Audio",
             AddKind::AudioOut => "Audioausgabe",
             AddKind::AudioIn => "Audioeingabe",
             AddKind::Image => "Bild",
@@ -75,6 +78,7 @@ impl AddKind {
     pub fn icon(&self) -> super::icons::Icon {
         use super::icons::Icon;
         match self {
+            AddKind::AppAudio => Icon::Window,
             AddKind::AudioOut => Icon::Speaker,
             AddKind::AudioIn => Icon::Mic,
             AddKind::Image => Icon::Image,
@@ -97,7 +101,8 @@ impl AddKind {
     fn matches(&self, k: &SourceKind) -> bool {
         matches!(
             (self, k),
-            (AddKind::AudioOut, SourceKind::AudioOut { .. })
+            (AddKind::AppAudio, SourceKind::AppAudio { .. })
+                | (AddKind::AudioOut, SourceKind::AudioOut { .. })
                 | (AddKind::AudioIn, SourceKind::AudioIn { .. })
                 | (AddKind::Image, SourceKind::Image { .. })
                 | (AddKind::Slideshow, SourceKind::Slideshow(_))
@@ -155,6 +160,10 @@ impl AddDialog {
             AddKind::AudioIn => crate::audio::list_input_devices()
                 .into_iter()
                 .map(|d| Choice { label: d.clone(), kind: SourceKind::AudioIn { uid: 0, device: Some(d) } })
+                .collect(),
+            AddKind::AppAudio => crate::audio::app_capture::list_programs()
+                .into_iter()
+                .map(|p| Choice { label: p.clone(), kind: SourceKind::AppAudio { uid: 0, exe: p } })
                 .collect(),
             AddKind::AudioOut => crate::audio::list_output_devices()
                 .into_iter()
@@ -253,7 +262,7 @@ fn add_dialog(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
             });
             ui.add_space(6.0);
             match d.kind {
-                AddKind::Monitor | AddKind::Window | AddKind::Webcam | AddKind::AudioIn | AddKind::AudioOut => {
+                AddKind::Monitor | AddKind::Window | AddKind::Webcam | AddKind::AudioIn | AddKind::AudioOut | AddKind::AppAudio => {
                     if matches!(d.kind, AddKind::AudioIn | AddKind::AudioOut) {
                         ui.radio_value(&mut d.pick, usize::MAX, "Standardgerät");
                     }
@@ -386,7 +395,7 @@ fn make_kind(d: &AddDialog, s: &Arc<Shared>) -> Option<SourceKind> {
     use crate::model::{BrowserCfg, ClockCfg, ClockMode, GameCfg, MediaCfg, SlideCfg};
     let video: Vec<&str> = crate::sources::media::MEDIA_EXT.to_vec();
     match d.kind {
-        AddKind::Monitor | AddKind::Window | AddKind::Webcam => d.choices.get(d.pick).map(|c| c.kind.clone()),
+        AddKind::Monitor | AddKind::Window | AddKind::Webcam | AddKind::AppAudio => d.choices.get(d.pick).map(|c| c.kind.clone()),
         AddKind::AudioIn | AddKind::AudioOut => {
             let dev = if d.pick == usize::MAX { None } else { d.choices.get(d.pick).and_then(|c| match &c.kind { SourceKind::AudioIn { device, .. } | SourceKind::AudioOut { device, .. } => device.clone(), _ => None }) };
             Some(if d.kind == AddKind::AudioIn { SourceKind::AudioIn { uid: 0, device: dev } } else { SourceKind::AudioOut { uid: 0, device: dev } })

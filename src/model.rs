@@ -91,6 +91,11 @@ pub enum SourceKind {
         uid: u64,
         device: Option<String>,
     },
+    /// Ton eines einzelnen Programms (wie „Anwendungsaudioaufnahme“ in OBS), z. B. Discord.
+    AppAudio {
+        uid: u64,
+        exe: String,
+    },
 }
 
 pub(crate) fn yes() -> bool {
@@ -433,6 +438,7 @@ impl SourceKind {
             SourceKind::Browser(_) => "Browser",
             SourceKind::AudioIn { .. } => "Audioeingabeaufnahme",
             SourceKind::AudioOut { .. } => "Audioausgabeaufnahme",
+            SourceKind::AppAudio { .. } => "Anwendungs-Audio",
         }
     }
 
@@ -443,14 +449,14 @@ impl SourceKind {
             SourceKind::Slideshow(c) => Some(c.uid),
             SourceKind::Clock(c) => Some(c.uid),
             SourceKind::Browser(c) => Some(c.uid),
-            SourceKind::AudioIn { uid, .. } | SourceKind::AudioOut { uid, .. } => Some(*uid),
+            SourceKind::AudioIn { uid, .. } | SourceKind::AudioOut { uid, .. } | SourceKind::AppAudio { uid, .. } => Some(*uid),
             _ => None,
         }
     }
 
     /// Reine Audioquelle ohne Bild.
     pub fn audio_only(&self) -> bool {
-        matches!(self, SourceKind::AudioIn { .. } | SourceKind::AudioOut { .. })
+        matches!(self, SourceKind::AudioIn { .. } | SourceKind::AudioOut { .. } | SourceKind::AppAudio { .. })
     }
 
     /// Schlüssel, über den gleiche Quellen in mehreren Szenen geteilt werden.
@@ -716,6 +722,8 @@ pub enum TrackKind {
     Network { host: String, feed: String, #[serde(default)] code: String },
     /// Ton einer Medienquelle in einer Szene.
     Media { uid: u64 },
+    /// Ton eines einzelnen Programms (z. B. „Discord.exe“), nur Windows.
+    App { exe: String },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1657,7 +1665,7 @@ impl Project {
             SourceKind::Slideshow(c) if c.uid == 0 => c.uid = fresh,
             SourceKind::Clock(c) if c.uid == 0 => c.uid = fresh,
             SourceKind::Browser(c) if c.uid == 0 => c.uid = fresh,
-            SourceKind::AudioIn { uid, .. } | SourceKind::AudioOut { uid, .. } if *uid == 0 => *uid = fresh,
+            SourceKind::AudioIn { uid, .. } | SourceKind::AudioOut { uid, .. } | SourceKind::AppAudio { uid, .. } if *uid == 0 => *uid = fresh,
             _ => {}
         }
         let (w, h, fit) = match &kind {
@@ -1675,7 +1683,7 @@ impl Project {
             SourceKind::Text { .. } | SourceKind::Clock(_) => (cw * 0.5, ch * 0.15, true),
             SourceKind::Browser(b) => (b.width as f32, b.height as f32, true),
             // Reine Audioquellen haben keine Fläche.
-            SourceKind::AudioIn { .. } | SourceKind::AudioOut { .. } => (0.0, 0.0, false),
+            SourceKind::AudioIn { .. } | SourceKind::AudioOut { .. } | SourceKind::AppAudio { .. } => (0.0, 0.0, false),
         };
         let (x, y) = match kind {
             SourceKind::Webcam { .. } => (cw - w - cw * 0.03, ch - h - ch * 0.04),
@@ -1686,6 +1694,7 @@ impl Project {
             SourceKind::Media(c) => Some((c.uid, TrackKind::Media { uid: c.uid })),
             SourceKind::AudioIn { uid, device } => Some((*uid, TrackKind::Input { device: device.clone() })),
             SourceKind::AudioOut { uid, device } => Some((*uid, TrackKind::Desktop { device: device.clone() })),
+            SourceKind::AppAudio { uid, exe } => Some((*uid, TrackKind::App { exe: exe.clone() })),
             _ => None,
         };
         if let Some((uid, tk)) = track_kind {
@@ -1742,6 +1751,7 @@ impl Project {
                 (SourceKind::AudioOut { device, .. }, TrackKind::Desktop { device: d }) => *d = device.clone(),
                 (SourceKind::AudioIn { device, .. }, k) => *k = TrackKind::Input { device: device.clone() },
                 (SourceKind::AudioOut { device, .. }, k) => *k = TrackKind::Desktop { device: device.clone() },
+                (SourceKind::AppAudio { exe, .. }, k) => *k = TrackKind::App { exe: exe.clone() },
                 _ => {}
             }
         }

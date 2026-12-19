@@ -1,6 +1,7 @@
 //! Audio: Eingänge und Systemton aufnehmen, pro Spur Effekte anwenden, mischen,
 //! Pegel und Spektrum messen, mithören und an die Ausgaben weitergeben.
 
+pub mod app_capture;
 pub mod dsp;
 
 use crate::model::{Track, TrackKind};
@@ -137,6 +138,7 @@ fn build_input(host: &cpal::Host, kind: &TrackKind, ring: Arc<Mutex<Ring>>) -> R
         }
         TrackKind::Network { .. } => return Err("Netzwerk-Ton wird gesondert gestartet".into()),
         TrackKind::Media { .. } => return Err("Medien-Ton kommt von der Medienquelle".into()),
+        TrackKind::App { .. } => return Err("Anwendungs-Ton wird gesondert gestartet".into()),
     };
     let channels = cfg.channels() as usize;
     let rate = cfg.sample_rate() as f64;
@@ -308,6 +310,26 @@ fn run(shared: Arc<Shared>) {
                 net: None,
             });
             if matches!(t.kind, TrackKind::Media { .. }) {
+                continue;
+            }
+            if let TrackKind::App { exe } = &t.kind {
+                if entry.net.is_none() {
+                    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let status = Arc::new(Mutex::new(String::new()));
+                    *entry.ring.lock() = Ring::new(OUT_RATE, OUT_RATE, 250.0);
+                    let ring = entry.ring.clone();
+                    app_capture::start(exe.clone(), stop.clone(), status.clone(), move |pcm| ring.lock().push_interleaved(pcm, 2));
+                    entry.net = Some((stop, status));
+                }
+                if let Some((_, status)) = &entry.net {
+                    let msg = status.lock().clone();
+                    let mut a = shared.audio.lock();
+                    if msg.is_empty() {
+                        a.device_errors.remove(&t.id);
+                    } else {
+                        a.device_errors.insert(t.id, msg);
+                    }
+                }
                 continue;
             }
             if let TrackKind::Network { host, feed, code } = &t.kind {

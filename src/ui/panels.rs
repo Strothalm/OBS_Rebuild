@@ -150,7 +150,9 @@ fn preview(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
     }
     let scale = fit * st.zoom;
     let size = Vec2::new(cw * scale, ch * scale);
-    let max_pan = ((size - avail.size()) / 2.0).max(Vec2::ZERO);
+    // Beim Zoomen darf das Bild bis an den Rand wandern: so bleibt die Stelle unter der Maus stehen,
+    // auch in den Ecken (nicht nur in der Mitte).
+    let max_pan = ((size - avail.size()) / 2.0).max(Vec2::ZERO) + if st.zoom > 1.0 { (avail.size() - size).max(Vec2::ZERO) / 2.0 } else { Vec2::ZERO };
     st.pan = st.pan.clamp(-max_pan, max_pan);
     let img_rect = Rect::from_center_size(avail.center() + st.pan, size);
     // Vorschau in genau der angezeigten Größe anfordern (echte Bildschirmpixel), dann ist sie scharf.
@@ -527,10 +529,11 @@ fn scenes(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
             let id = sc.id;
             resp.context_menu(|ui| super::menus::scene_menu(ui, s, st, id));
         }
-        ui.allocate_space(Vec2::new(ui.available_width(), (ui.available_height()).max(20.0)))
+        // Freie Fläche unter den Einträgen (nur dort, sonst schluckt sie die Klicks auf die Szenen).
+        ui.allocate_response(Vec2::new(ui.available_width(), ui.available_height().max(20.0)), Sense::click())
     });
     // Rechtsklick in die freie Fläche der Liste.
-    let free = ui.interact(area.inner_rect, ui.id().with("scene-free"), Sense::click());
+    let free = area.inner;
     free.context_menu(|ui| {
         if ui.button("Neue Szene").clicked() {
             add_scene(s);
@@ -702,9 +705,10 @@ fn sources(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                 }
             }
         }
-        ui.allocate_space(Vec2::new(ui.available_width(), ui.available_height().max(20.0)))
+        // Freie Fläche unter den Einträgen (nur dort, sonst schluckt sie die Klicks auf die Quellen).
+        ui.allocate_response(Vec2::new(ui.available_width(), ui.available_height().max(20.0)), Sense::click())
     });
-    let free = ui.interact(area.inner_rect, ui.id().with("src-free"), Sense::click());
+    let free = area.inner;
     if free.clicked() {
         st.selected_item = None;
         st.selected_group = None;
@@ -1000,11 +1004,15 @@ fn mixer(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                 (vec![], Some(String::new()))
             }
             crate::model::TrackKind::Media { .. } => (vec![], Some(String::new())),
+            crate::model::TrackKind::App { exe } => {
+                ui.label(RichText::new(format!("Programm: {exe}")).size(12.0));
+                (vec![], Some(String::new()))
+            }
         };
-        let is_net = bound || matches!(t2.kind, crate::model::TrackKind::Network { .. } | crate::model::TrackKind::Media { .. });
+        let is_net = bound || matches!(t2.kind, crate::model::TrackKind::Network { .. } | crate::model::TrackKind::Media { .. } | crate::model::TrackKind::App { .. });
         let mut pick = |d: Option<String>| match &mut t2.kind {
             crate::model::TrackKind::Input { device } | crate::model::TrackKind::Desktop { device } => *device = d,
-            crate::model::TrackKind::Network { .. } | crate::model::TrackKind::Media { .. } => {}
+            crate::model::TrackKind::Network { .. } | crate::model::TrackKind::Media { .. } | crate::model::TrackKind::App { .. } => {}
         };
         if !is_net && ui.radio(current.is_none(), "Standardgerät").clicked() {
             pick(None);
@@ -1038,6 +1046,22 @@ fn mixer(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
         if glass::button(ui, &st.tex, "+ Desktop-Audio", None, false, 0.0).clicked() {
             add_track(s, crate::model::TrackKind::Desktop { device: None }, "Desktop-Audio");
         }
+        let app = glass::button(ui, &st.tex, "+ Anwendung", None, false, 0.0).on_hover_text("Ton nur eines Programms, z. B. Discord (Windows 11)");
+        egui::Popup::menu(&app).show(|ui| {
+            ui.set_min_width(220.0);
+            ui.label(RichText::new("Ton dieses Programms aufnehmen:").size(11.0).color(glass::dim()));
+            let list = crate::audio::app_capture::list_programs();
+            if list.is_empty() {
+                ui.label(RichText::new("Keine Programme gefunden (nur unter Windows)").color(glass::WARN));
+            }
+            for p in list {
+                if ui.button(&p).clicked() {
+                    let name = p.trim_end_matches(".exe").trim_end_matches(".EXE").to_string();
+                    add_track(s, crate::model::TrackKind::App { exe: p }, &name);
+                    ui.close();
+                }
+            }
+        });
     };
 
     if vertical {
@@ -1056,6 +1080,7 @@ fn mixer(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                             crate::model::TrackKind::Desktop { .. } => Icon::Speaker,
                             crate::model::TrackKind::Network { .. } => Icon::Link,
                             crate::model::TrackKind::Media { .. } => Icon::Film,
+                            crate::model::TrackKind::App { .. } => Icon::Window,
                         };
                         ui.horizontal(|ui| {
                             icons::show(ui, icon, 14.0, glass::accent());
@@ -1123,6 +1148,7 @@ fn mixer(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                             crate::model::TrackKind::Desktop { .. } => Icon::Speaker,
                             crate::model::TrackKind::Network { .. } => Icon::Link,
                             crate::model::TrackKind::Media { .. } => Icon::Film,
+                            crate::model::TrackKind::App { .. } => Icon::Window,
                         };
                         icons::show(ui, icon, 16.0, glass::accent());
                         ui.label(RichText::new(&t.name).strong());
