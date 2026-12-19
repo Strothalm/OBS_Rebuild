@@ -10,10 +10,12 @@ pub fn dir() -> PathBuf {
 }
 
 pub fn load_project() -> Project {
-    std::fs::read_to_string(dir().join("projekt.json"))
+    let mut p = std::fs::read_to_string(dir().join("projekt.json"))
         .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(Project::default_project)
+        .and_then(|s| serde_json::from_str::<Project>(&s).ok())
+        .unwrap_or_else(Project::default_project);
+    p.settings.migrate();
+    p
 }
 
 pub fn save_project(p: &Project) {

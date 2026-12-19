@@ -1,7 +1,6 @@
 //! Ausgaben: Aufnahme (Windows-Hardware-Encoder oder ffmpeg) und Livestream (ffmpeg, RTMP).
 
-#[allow(unused_imports)]
-use crate::model::{Codec, RecordBackend, Settings};
+use crate::model::{Codec, Encoder, RateControl, Settings, Speed};
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use parking_lot::Mutex;
 use std::io::{Read, Write};
@@ -38,6 +37,10 @@ pub struct Outputs {
 }
 
 impl Outputs {
+    pub fn active(&self) -> bool {
+        self.rec.is_some() || self.stream.is_some()
+    }
+
     pub fn push_video(&mut self, rgba: &[u8], w: u32, h: u32, ts: Duration) {
         if let Some(s) = self.rec.as_mut() {
             s.video(rgba, w, h, ts);
@@ -69,23 +72,43 @@ impl Outputs {
     }
 }
 
-pub fn start_recording(out: &mut Outputs, s: &Settings) -> Result<String, String> {
+/// Dateiname aus dem Muster der Einstellungen, z. B. „Klarsicht %Y-%m-%d %H-%M-%S“.
+/// `%SZENE` wird durch den Namen der laufenden Szene ersetzt.
+pub fn file_name(pattern: &str, scene: &str) -> String {
+    use chrono::format::{Item, StrftimeItems};
+    let clean = |t: &str| t.chars().map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { '_' } else { c }).collect::<String>();
+    let pat = pattern.replace("%SZENE", &clean(scene).replace('%', ""));
+    let ok = !pat.trim().is_empty() && StrftimeItems::new(&pat).all(|i| !matches!(i, Item::Error));
+    let pat = if ok { pat } else { "Klarsicht %Y-%m-%d %H-%M-%S".to_string() };
+    let name = clean(&chrono::Local::now().format(&pat).to_string());
+    let name = name.trim().trim_end_matches('.').to_string();
+    if name.is_empty() { "Klarsicht".into() } else { name }
+}
+
+pub fn start_recording(out: &mut Outputs, s: &Settings, scene: &str) -> Result<String, String> {
     if out.rec.is_some() {
         return Err("Aufnahme läuft bereits".into());
     }
-    let stamp = timestamp();
     let dir = PathBuf::from(&s.record_dir);
-    let _ = std::fs::create_dir_all(&dir);
-    let status: StatusRef = Arc::new(Mutex::new(SinkStatus::default()));
-    let sink: Box<dyn Sink> = match s.record_backend {
-        #[cfg(windows)]
-        RecordBackend::Windows => {
-            let path = dir.join(format!("Klarsicht {stamp}.mp4"));
-            Box::new(win_rec::WinRecorder::start(s, path, status.clone())?)
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Aufnahmeordner nicht verfügbar: {e}"))?;
+    let base = file_name(&s.out.filename, scene);
+    // Nicht überschreiben: bei Namensgleichheit eine Zahl anhängen.
+    let unique = |ext: &str| {
+        let mut p = dir.join(format!("{base}.{ext}"));
+        let mut n = 2;
+        while p.exists() {
+            p = dir.join(format!("{base} ({n}).{ext}"));
+            n += 1;
         }
+        p
+    };
+    let status: StatusRef = Arc::new(Mutex::new(SinkStatus::default()));
+    let sink: Box<dyn Sink> = match s.out.rec_encoder {
+        #[cfg(windows)]
+        Encoder::MediaFoundation => Box::new(win_rec::WinRecorder::start(s, unique("mp4"), status.clone())?),
         _ => {
-            let path = dir.join(format!("Klarsicht {stamp}.mkv"));
-            Box::new(FfmpegSink::start(s, Target::File(path), status.clone())?)
+            let path = unique(s.out.rec_format.ext());
+            Box::new(FfmpegSink::start(s, Target::File(path), status.clone(), Profile::recording(s))?)
         }
     };
     let target = status.lock().target.clone();
@@ -109,7 +132,7 @@ pub fn start_stream(out: &mut Outputs, s: &Settings) -> Result<(), String> {
         return Err("Kein Stream-Ziel eingetragen (Einstellungen → Stream)".into());
     }
     let status: StatusRef = Arc::new(Mutex::new(SinkStatus::default()));
-    let sink = FfmpegSink::start(s, Target::Stream(targets), status.clone())?;
+    let sink = FfmpegSink::start(s, Target::Stream(targets), status.clone(), Profile::stream(s))?;
     out.stream_status = status;
     out.stream = Some(Box::new(sink));
     Ok(())
@@ -220,30 +243,159 @@ fn no_window(c: &mut Command) {
     let _ = c;
 }
 
-/// Sucht den schnellsten funktionierenden Encoder (Grafikkarte vor CPU).
-fn pick_encoder(ffmpeg: &PathBuf, codec: Codec) -> &'static str {
-    static CACHE: Mutex<Vec<(Codec, &'static str)>> = Mutex::new(Vec::new());
-    if let Some((_, e)) = CACHE.lock().iter().find(|(c, _)| *c == codec) {
-        return e;
+fn encoder_works(ffmpeg: &PathBuf, enc: &str) -> bool {
+    static CACHE: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+    if let Some((_, ok)) = CACHE.lock().iter().find(|(e, _)| e == enc) {
+        return *ok;
     }
-    let list: &[&'static str] = match codec {
-        Codec::H264 => &["h264_nvenc", "h264_amf", "h264_qsv", "h264_mf", "libx264"],
-        Codec::Hevc => &["hevc_nvenc", "hevc_amf", "hevc_qsv", "hevc_mf", "libx265"],
+    let mut c = Command::new(ffmpeg);
+    c.args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=s=320x180:d=0.1", "-frames:v", "2", "-c:v", enc, "-f", "null", "-"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    no_window(&mut c);
+    let ok = c.status().map(|s| s.success()).unwrap_or(false);
+    CACHE.lock().push((enc.to_string(), ok));
+    ok
+}
+
+/// Name des ffmpeg-Encoders für die Auswahl. „Automatisch“ nimmt den schnellsten, der funktioniert.
+fn ffmpeg_encoder(ffmpeg: &PathBuf, codec: Codec, choice: Encoder) -> Result<&'static str, String> {
+    let (nv, amf, qsv, mf, cpu) = match codec {
+        Codec::H264 => ("h264_nvenc", "h264_amf", "h264_qsv", "h264_mf", "libx264"),
+        Codec::Hevc => ("hevc_nvenc", "hevc_amf", "hevc_qsv", "hevc_mf", "libx265"),
     };
-    let found = list
-        .iter()
-        .copied()
-        .find(|enc| {
-            let mut c = Command::new(ffmpeg);
-            c.args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=s=320x180:d=0.1", "-frames:v", "2", "-c:v", enc, "-f", "null", "-"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            no_window(&mut c);
-            c.status().map(|s| s.success()).unwrap_or(false)
-        })
-        .unwrap_or("libx264");
-    CACHE.lock().push((codec, found));
-    found
+    let wanted = match choice {
+        Encoder::Auto => {
+            return Ok([nv, amf, qsv, mf].into_iter().find(|e| encoder_works(ffmpeg, e)).unwrap_or(cpu));
+        }
+        Encoder::Nvenc => nv,
+        Encoder::Amf => amf,
+        Encoder::Qsv => qsv,
+        Encoder::X264 => cpu,
+        Encoder::MediaFoundation => mf,
+    };
+    if encoder_works(ffmpeg, wanted) {
+        Ok(wanted)
+    } else {
+        Err(format!("{} ist auf diesem PC nicht verfügbar (Grafikkarte oder Treiber). Wähle „Automatisch“.", choice.label()))
+    }
+}
+
+/// Prüft, welche Encoder auf diesem PC funktionieren (für die Einstellungen).
+pub fn probe_encoders(s: &Settings) -> Result<Vec<(String, bool)>, String> {
+    let ffmpeg = find_ffmpeg(s).ok_or("ffmpeg wurde nicht gefunden")?;
+    let mut v = Vec::new();
+    for (name, enc) in [("NVIDIA NVENC", "h264_nvenc"), ("AMD AMF", "h264_amf"), ("Intel QuickSync", "h264_qsv"), ("Windows Media Foundation", "h264_mf"), ("x264", "libx264")] {
+        v.push((name.to_string(), encoder_works(&ffmpeg, enc)));
+    }
+    Ok(v)
+}
+
+/// Encoder-Einstellungen für eine Ausgabe.
+pub struct Profile {
+    pub encoder: Encoder,
+    pub rate: RateControl,
+    pub bitrate_kbps: u32,
+    pub cq: u32,
+    pub keyint_sec: u32,
+    pub speed: Speed,
+    pub audio_kbps: u32,
+    pub live: bool,
+}
+
+impl Profile {
+    pub fn stream(s: &Settings) -> Self {
+        let rate = if s.out.stream_rate == RateControl::Cqp { RateControl::Cbr } else { s.out.stream_rate };
+        Self {
+            encoder: if s.out.stream_encoder == Encoder::MediaFoundation { Encoder::Auto } else { s.out.stream_encoder },
+            rate,
+            bitrate_kbps: s.bitrate_kbps,
+            cq: 23,
+            keyint_sec: s.out.keyint_sec.clamp(1, 10),
+            speed: s.out.speed,
+            audio_kbps: s.out.audio_kbps,
+            live: true,
+        }
+    }
+    pub fn recording(s: &Settings) -> Self {
+        Self {
+            encoder: if s.out.rec_encoder == Encoder::MediaFoundation { Encoder::Auto } else { s.out.rec_encoder },
+            rate: s.out.rec_rate,
+            bitrate_kbps: s.out.rec_bitrate_kbps,
+            cq: s.out.rec_cq.clamp(10, 40),
+            keyint_sec: s.out.keyint_sec.clamp(1, 10),
+            speed: s.out.speed,
+            audio_kbps: s.out.audio_kbps.max(160),
+            live: false,
+        }
+    }
+
+    /// ffmpeg-Argumente für Ratenkontrolle, Tempo und Profil.
+    fn args(&self, enc: &str, fps: u32) -> Vec<String> {
+        let br = format!("{}k", self.bitrate_kbps);
+        let peak = format!("{}k", self.bitrate_kbps * 3 / 2);
+        let buf = format!("{}k", self.bitrate_kbps * 2);
+        let cq = self.cq.to_string();
+        let mut a: Vec<String> = vec![];
+        let mut push = |v: &[&str]| a.extend(v.iter().map(|s| s.to_string()));
+        let family = if enc.ends_with("nvenc") {
+            "nvenc"
+        } else if enc.ends_with("amf") {
+            "amf"
+        } else if enc.ends_with("qsv") {
+            "qsv"
+        } else if enc.ends_with("_mf") {
+            "mf"
+        } else {
+            "cpu"
+        };
+        match (family, self.rate) {
+            ("cpu", RateControl::Cbr) => push(&["-b:v", &br, "-minrate", &br, "-maxrate", &br, "-bufsize", &buf]),
+            ("cpu", RateControl::Vbr) => push(&["-b:v", &br, "-maxrate", &peak, "-bufsize", &buf]),
+            ("cpu", RateControl::Cqp) => push(&["-crf", &cq]),
+            ("nvenc", RateControl::Cbr) => push(&["-rc", "cbr", "-b:v", &br, "-maxrate", &br, "-bufsize", &buf]),
+            ("nvenc", RateControl::Vbr) => push(&["-rc", "vbr", "-b:v", &br, "-maxrate", &peak, "-bufsize", &buf]),
+            ("nvenc", RateControl::Cqp) => push(&["-rc", "constqp", "-qp", &cq]),
+            ("amf", RateControl::Cbr) => push(&["-rc", "cbr", "-b:v", &br, "-maxrate", &br, "-bufsize", &buf]),
+            ("amf", RateControl::Vbr) => push(&["-rc", "vbr_peak", "-b:v", &br, "-maxrate", &peak]),
+            ("amf", RateControl::Cqp) => push(&["-rc", "cqp", "-qp_i", &cq, "-qp_p", &cq, "-qp_b", &cq]),
+            ("qsv", RateControl::Cbr) => push(&["-b:v", &br, "-maxrate", &br, "-bufsize", &buf]),
+            ("qsv", RateControl::Vbr) => push(&["-b:v", &br, "-maxrate", &peak]),
+            ("qsv", RateControl::Cqp) => push(&["-global_quality", &cq]),
+            ("mf", RateControl::Cqp) => push(&["-rate_control", "quality", "-quality", "70"]),
+            ("mf", RateControl::Vbr) => push(&["-rate_control", "u_vbr", "-b:v", &br]),
+            (_, _) => push(&["-rate_control", "cbr", "-b:v", &br]),
+        }
+        let preset = match (family, self.speed) {
+            ("cpu", Speed::Quality) => Some(if self.live { "faster" } else { "medium" }),
+            ("cpu", Speed::Balanced) => Some("veryfast"),
+            ("cpu", Speed::Performance) => Some("superfast"),
+            ("nvenc", Speed::Quality) => Some("p6"),
+            ("nvenc", Speed::Balanced) => Some("p4"),
+            ("nvenc", Speed::Performance) => Some("p2"),
+            ("qsv", Speed::Quality) => Some("slow"),
+            ("qsv", Speed::Balanced) => Some("medium"),
+            ("qsv", Speed::Performance) => Some("veryfast"),
+            _ => None,
+        };
+        if let Some(p) = preset {
+            push(&["-preset", p]);
+        }
+        if family == "amf" {
+            push(&["-quality", match self.speed { Speed::Quality => "quality", Speed::Balanced => "balanced", Speed::Performance => "speed" }]);
+        }
+        if family == "cpu" && self.live && enc == "libx264" {
+            push(&["-tune", "zerolatency", "-x264-params", "nal-hrd=cbr"]);
+        }
+        if enc.starts_with("h264") || enc == "libx264" {
+            if family != "mf" {
+                push(&["-profile:v", "high"]);
+            }
+        }
+        let gop = (fps * self.keyint_sec).to_string();
+        push(&["-g", &gop, "-keyint_min", &gop]);
+        a
+    }
 }
 
 pub enum Target {
@@ -262,18 +414,16 @@ pub struct FfmpegSink {
 }
 
 impl FfmpegSink {
-    pub fn start(s: &Settings, target: Target, status: StatusRef) -> Result<Self, String> {
+    pub fn start(s: &Settings, target: Target, status: StatusRef, profile: Profile) -> Result<Self, String> {
         let ffmpeg = find_ffmpeg(s).ok_or_else(|| {
             "ffmpeg wurde nicht gefunden. Lege ffmpeg.exe neben Klarsicht.exe oder trage den Pfad in den Einstellungen ein."
                 .to_string()
         })?;
-        let enc = pick_encoder(&ffmpeg, s.codec);
+        let enc = ffmpeg_encoder(&ffmpeg, s.codec, profile.encoder)?;
         let port = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?.local_addr().map_err(|e| e.to_string())?.port();
         let fps = s.fps.to_string();
-        let size = format!("{}x{}", s.width, s.height);
-        let br = format!("{}k", s.bitrate_kbps);
-        let buf = format!("{}k", s.bitrate_kbps * 2);
-        let gop = (s.fps * 2).to_string();
+        let (ow, oh) = s.output_size();
+        let size = format!("{ow}x{oh}");
         let mut args: Vec<String> = [
             "-hide_banner", "-loglevel", "warning", "-stats", "-y",
             "-thread_queue_size", "64", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &size, "-r", &fps, "-i", "pipe:0",
@@ -284,15 +434,17 @@ impl FfmpegSink {
         .collect();
         args.push("-i".into());
         args.push(format!("tcp://127.0.0.1:{port}?listen=1"));
-        args.extend(["-map", "0:v", "-map", "1:a", "-c:v", enc, "-b:v", &br, "-maxrate", &br, "-bufsize", &buf, "-g", &gop, "-pix_fmt", "yuv420p"].iter().map(|s| s.to_string()));
-        match enc {
-            "libx264" | "libx265" => args.extend(["-preset", "veryfast"].iter().map(|s| s.to_string())),
-            "h264_nvenc" | "hevc_nvenc" => args.extend(["-preset", "p4"].iter().map(|s| s.to_string())),
-            _ => {}
-        }
-        args.extend(["-c:a", "aac", "-b:a", "160k", "-ar", "48000"].iter().map(|s| s.to_string()));
+        args.extend(["-map", "0:v", "-map", "1:a", "-c:v", enc, "-pix_fmt", if enc.ends_with("qsv") { "nv12" } else { "yuv420p" }].iter().map(|s| s.to_string()));
+        args.extend(profile.args(enc, s.fps));
+        let ab = format!("{}k", profile.audio_kbps.clamp(64, 320));
+        args.extend(["-c:a", "aac", "-b:a", &ab, "-ar", "48000"].iter().map(|s| s.to_string()));
         let label = match &target {
             Target::File(p) => {
+                let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+                if ext == "mp4" || ext == "mov" {
+                    // Fragmentiert schreiben: Datei bleibt auch bei Absturz oder Stromausfall lesbar.
+                    args.extend(["-movflags", "+frag_keyframe+empty_moov+default_base_moof"].iter().map(|s| s.to_string()));
+                }
                 args.push(p.to_string_lossy().to_string());
                 p.to_string_lossy().to_string()
             }
@@ -405,8 +557,8 @@ impl FfmpegSink {
             audio_tx: Some(audio_tx),
             child: Arc::new(Mutex::new(child)),
             status,
-            w: s.width,
-            h: s.height,
+            w: ow,
+            h: oh,
         })
     }
 }
@@ -484,7 +636,7 @@ mod win_rec {
         pub fn start(s: &Settings, path: PathBuf, status: StatusRef) -> Result<Self, String> {
             let (tx, rx) = bounded::<Msg>(300);
             let (ready_tx, ready_rx) = bounded::<Result<(), String>>(1);
-            let (w, h, fps, br) = (s.width, s.height, s.fps, s.bitrate_kbps);
+            let ((w, h), fps, br) = (s.output_size(), s.fps, s.out.rec_bitrate_kbps);
             let sub = match s.codec {
                 Codec::H264 => VideoSettingsSubType::H264,
                 Codec::Hevc => VideoSettingsSubType::HEVC,
@@ -605,6 +757,28 @@ mod tests {
     }
 
     #[test]
+    fn file_names_are_safe() {
+        assert!(!file_name("Aufnahme %SZENE", "Spiel: Teil 1/2").contains(':'));
+        assert!(file_name("Aufnahme %SZENE", "Pause").starts_with("Aufnahme Pause"));
+        // Ungültiges Muster fällt auf den Standard zurück, statt abzustürzen.
+        assert!(file_name("%Q%", "x").starts_with("Klarsicht"));
+        assert!(!file_name("", "x").is_empty());
+    }
+
+    #[test]
+    fn profile_args_per_encoder() {
+        let s = Settings::default();
+        let p = Profile::recording(&s);
+        let a = p.args("libx264", 30).join(" ");
+        assert!(a.contains("-g 60"));
+        let mut p = Profile::stream(&s);
+        p.rate = RateControl::Cbr;
+        assert!(p.args("h264_nvenc", 60).join(" ").contains("-rc cbr"));
+        p.rate = RateControl::Cqp;
+        assert!(p.args("libx264", 30).join(" ").contains("-crf"));
+    }
+
+    #[test]
     fn timestamp_is_filename_safe() {
         let t = timestamp();
         assert_eq!(t.len(), 19);
@@ -648,7 +822,7 @@ mod ffmpeg_tests {
         let Some(s) = settings() else { return };
         let path = std::env::temp_dir().join(format!("klarsicht-test-{}.mkv", std::process::id()));
         let status: StatusRef = Arc::new(Mutex::new(SinkStatus::default()));
-        let mut sink = FfmpegSink::start(&s, Target::File(path.clone()), status.clone()).unwrap();
+        let mut sink = FfmpegSink::start(&s, Target::File(path.clone()), status.clone(), Profile::recording(&s)).unwrap();
         feed(&mut sink, &s);
         Box::new(sink).stop();
         let t = Instant::now();
@@ -674,7 +848,7 @@ mod ffmpeg_tests {
         b.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
         let urls = vec![format!("udp://{}", a.local_addr().unwrap()), format!("udp://{}", b.local_addr().unwrap())];
         let status: StatusRef = Arc::new(Mutex::new(SinkStatus::default()));
-        let mut sink = FfmpegSink::start(&s, Target::Stream(urls), status.clone()).unwrap();
+        let mut sink = FfmpegSink::start(&s, Target::Stream(urls), status.clone(), Profile::stream(&s)).unwrap();
         let h = std::thread::spawn(move || {
             let mut buf = [0u8; 2048];
             (a.recv(&mut buf).is_ok(), b.recv(&mut buf).is_ok())

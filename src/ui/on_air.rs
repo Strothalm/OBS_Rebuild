@@ -68,22 +68,26 @@ pub fn set_preview(s: &Arc<Shared>, idx: usize) {
     }
 }
 
-fn monitor(ui: &mut Ui, rect: Rect, tex: Option<egui::TextureId>, label: &str, live: bool, color: Color32, empty_hint: &str) {
+/// Zeichnet einen Monitor und gibt die Breite des Bildes in echten Bildschirmpixeln zurück.
+#[allow(clippy::too_many_arguments)]
+fn monitor(ui: &mut Ui, rect: Rect, tex: Option<egui::TextureId>, label: &str, live: bool, color: Color32, empty_hint: &str, aspect: f32) -> u32 {
     let p = ui.painter();
     let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 26.0));
     p.text(header.left_center() + Vec2::new(2.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(12.5), color);
     let area = Rect::from_min_max(Pos2::new(rect.left(), header.bottom() + 4.0), rect.max);
-    let aspect = 16.0 / 9.0;
     let w = area.width().min(area.height() * aspect);
+    let ppp = ui.ctx().pixels_per_point();
     let img = Rect::from_center_size(area.center(), Vec2::new(w, w / aspect));
-    p.rect_filled(img, CornerRadius::same(10), Color32::BLACK);
+    let img = Rect::from_min_size((img.min.to_vec2() * ppp).round().to_pos2() / ppp, img.size());
+    p.rect_filled(img, CornerRadius::ZERO, Color32::BLACK);
     if let Some(t) = tex {
-        p.add(egui::epaint::RectShape::filled(img, CornerRadius::same(10), Color32::WHITE).with_texture(t, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))));
+        p.image(t, img, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
     } else {
         p.text(img.center(), Align2::CENTER_CENTER, empty_hint, FontId::proportional(13.0), glass::dim());
     }
     let stroke = if live { Stroke::new(3.0, color) } else { Stroke::new(1.0, glass::fg(30)) };
-    p.rect_stroke(img, CornerRadius::same(10), stroke, StrokeKind::Outside);
+    p.rect_stroke(img, CornerRadius::ZERO, stroke, StrokeKind::Outside);
+    (w * ppp).round() as u32
 }
 
 pub fn show(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
@@ -114,7 +118,7 @@ pub fn show(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
     {
         let p = ui.painter();
         let badge = Rect::from_min_size(top.left_center() - Vec2::new(0.0, 16.0), Vec2::new(118.0, 32.0));
-        let pulse = ((t * 2.2).sin() * 0.5 + 0.5) as f32;
+        let pulse = if glass::reduce_motion() { 1.0 } else { ((t * 2.2).sin() * 0.5 + 0.5) as f32 };
         let (bg, fg) = if on_air {
             (Color32::from_rgb(200 + (40.0 * pulse) as u8, 30, 45), Color32::WHITE)
         } else {
@@ -132,7 +136,7 @@ pub fn show(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
             let secs = ss.started.map(|s| s.elapsed().as_secs()).unwrap_or(0);
             p.text(Pos2::new(x, top.center().y), Align2::LEFT_CENTER, format!("● LIVE {} · {:.0} kbit/s", super::hms(secs), ss.kbps), FontId::proportional(14.0), glass::LIVE);
         }
-        if on_air {
+        if on_air && !glass::reduce_motion() {
             ctx.request_repaint();
         }
     }
@@ -169,22 +173,29 @@ pub fn show(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
 
     let studio_name = studio.and_then(|id| scenes.iter().find(|(sid, _)| *sid == id)).map(|(_, n)| n.clone());
     let prog_name = scenes.get(active).map(|(_, n)| n.clone()).unwrap_or_default();
-    monitor(
+    let aspect = {
+        let p = s.project.read();
+        p.settings.width as f32 / p.settings.height.max(1) as f32
+    };
+    let sw = monitor(
         ui,
         left,
         studio_tex,
         &format!("VORSCHAU  ·  {}", studio_name.as_deref().unwrap_or("–")),
         studio.is_some(),
         glass::OK,
-        "Szene unten antippen, um sie vorzubereiten",
+        "Szene unten anklicken, um sie vorzubereiten",
+        aspect,
     );
-    monitor(ui, right, prog_tex, &format!("PROGRAMM  ·  {prog_name}"), true, if on_air { glass::REC } else { glass::fg(120) }, "");
+    let pw = monitor(ui, right, prog_tex, &format!("PROGRAMM  ·  {prog_name}"), true, if on_air { glass::REC } else { glass::fg(120) }, "", aspect);
+    st.want_studio_w = st.want_studio_w.max(sw);
+    st.want_preview_w = st.want_preview_w.max(pw);
 
     // --- Übergang
     ui.scope_builder(egui::UiBuilder::new().max_rect(ctrl), |ui| {
         ui.vertical_centered_justified(|ui| {
             let can = studio.is_some() && progress.is_none();
-            let label = if progress.is_some() { "Läuft …" } else { "ÜBERGANG  ▶" };
+            let label = if progress.is_some() { "Läuft …" } else { "ÜBERGANG" };
             let r = glass::button(ui, &st.tex, label, Some(glass::accent()), can, ctrl.width());
             if r.on_hover_text("Leertaste oder Enter").clicked() && can {
                 take(s);
@@ -196,27 +207,50 @@ pub fn show(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
             }
             ui.add_space(10.0);
             glass::section_label(ui, "Übergang");
-            let (mut kind, mut ms) = {
+            let (list, cur) = {
                 let p = s.project.read();
-                (p.settings.transition_kind, p.settings.transition_ms as f32)
+                (p.settings.transitions.clone(), p.settings.current_transition)
             };
-            let before = (kind, ms);
-            for k in TransitionKind::ALL {
-                if glass::button(ui, &st.tex, k.label(), Some(glass::accent()), kind == k, ctrl.width()).clicked() {
-                    kind = k;
+            let mut pick = cur;
+            egui::ScrollArea::vertical().max_height((ctrl.height() - 170.0).max(60.0)).show(ui, |ui| {
+                for t in &list {
+                    if glass::button(ui, &st.tex, &t.name, Some(glass::accent()), t.id == cur, ctrl.width() - 8.0).clicked() {
+                        pick = t.id;
+                    }
                 }
+            });
+            if pick != cur {
+                s.project.write().settings.current_transition = pick;
+                s.touch();
             }
             ui.add_space(6.0);
-            if kind != TransitionKind::Cut {
-                ui.spacing_mut().slider_width = (ctrl.width() - 78.0).max(50.0);
-                ui.add(egui::Slider::new(&mut ms, 100.0..=2000.0).suffix(" ms").step_by(50.0).show_value(true));
+            if let Some(mut t) = list.iter().find(|t| t.id == pick).cloned() {
+                if t.kind != TransitionKind::Cut {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Dauer").color(glass::dim()));
+                        if ui.add(egui::DragValue::new(&mut t.duration_ms).range(50..=5000).speed(10).suffix(" ms")).changed() {
+                            if let Some(x) = s.project.write().settings.transitions.iter_mut().find(|x| x.id == t.id) {
+                                x.duration_ms = t.duration_ms;
+                            }
+                            s.touch();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        for ms in [300u32, 500, 1000] {
+                            if ui.small_button(format!("{ms}")).clicked() {
+                                if let Some(x) = s.project.write().settings.transitions.iter_mut().find(|x| x.id == t.id) {
+                                    x.duration_ms = ms;
+                                }
+                                s.touch();
+                            }
+                        }
+                    });
+                } else {
+                    ui.label(RichText::new("Schnitt: sofort").size(11.0).color(glass::dim()));
+                }
             }
-            if (kind, ms) != before {
-                let mut p = s.project.write();
-                p.settings.transition_kind = kind;
-                p.settings.transition_ms = ms as u32;
-                drop(p);
-                s.touch();
+            if ui.small_button("Übergänge verwalten …").clicked() {
+                st.focus_tab = Some(super::Tab::Transitions);
             }
         });
     });
@@ -284,37 +318,6 @@ pub fn show(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
         });
     });
     let _ = n;
-}
-
-/// Tastenkürzel, die nur in der ON-AIR-Ansicht gelten.
-pub fn keys(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
-    if ctx.egui_wants_keyboard_input() {
-        return;
-    }
-    let (take_key, num, f11) = ctx.input(|i| {
-        let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8, egui::Key::Num9];
-        let mut num = None;
-        for (n, k) in keys.iter().enumerate() {
-            if !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(*k) {
-                num = Some(n);
-            }
-        }
-        (i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter), num, i.key_pressed(egui::Key::F11))
-    });
-    if take_key {
-        take(s);
-    }
-    if let Some(n) = num {
-        if st.direct_mode {
-            cut_to(s, n);
-        } else {
-            set_preview(s, n);
-        }
-    }
-    if f11 {
-        let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
-    }
 }
 
 #[cfg(test)]

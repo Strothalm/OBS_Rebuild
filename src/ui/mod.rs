@@ -1,10 +1,15 @@
 //! Hauptfenster: eigene Titelleiste, andockbare Panels, Statusleiste und Dialoge.
 
+mod actions;
 mod dialogs;
+mod filters;
+mod menus;
+mod projector;
 pub mod glass;
 mod help;
 pub mod icons;
 mod on_air;
+mod settings;
 mod panels;
 
 use crate::model::Settings;
@@ -29,10 +34,11 @@ pub enum Tab {
     Stats,
     Collab,
     OnAir,
+    Transitions,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 10] = [
+    pub const ALL: [Tab; 11] = [
         Tab::Preview,
         Tab::OnAir,
         Tab::Scenes,
@@ -42,6 +48,7 @@ impl Tab {
         Tab::Effects,
         Tab::Controls,
         Tab::Collab,
+        Tab::Transitions,
         Tab::Stats,
     ];
     pub fn title(&self) -> &'static str {
@@ -56,6 +63,7 @@ impl Tab {
             Tab::Stats => "Statistik",
             Tab::Collab => "Zusammenarbeit",
             Tab::OnAir => "ON AIR",
+            Tab::Transitions => "Übergänge",
         }
     }
 }
@@ -64,11 +72,18 @@ pub fn default_layout() -> DockState<Tab> {
     let mut d = DockState::new(vec![Tab::Preview, Tab::OnAir]);
     let s = d.main_surface_mut();
     let [main, bottom] = s.split_below(NodeIndex::root(), 0.64, vec![Tab::Mixer, Tab::Effects]);
-    let [_, right] = s.split_right(main, 0.78, vec![Tab::Controls, Tab::Collab, Tab::Stats]);
+    let [_, right] = s.split_right(main, 0.78, vec![Tab::Controls, Tab::Transitions, Tab::Collab, Tab::Stats]);
     let [_, _] = s.split_below(right, 0.45, vec![Tab::Properties]);
     let [_, left] = s.split_left(bottom, 0.34, vec![Tab::Scenes]);
     let [_, _] = s.split_right(left, 0.5, vec![Tab::Sources]);
     d
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Projector {
+    Program,
+    Preview,
+    Source(u64),
 }
 
 pub enum DragMode {
@@ -81,6 +96,8 @@ pub struct Drag {
     pub mode: DragMode,
     pub start_canvas: Pos2,
     pub orig: [f32; 4],
+    /// Beim Verschieben einer Gruppe: Mitglieder mit Startposition.
+    pub members: Vec<(u64, f32, f32)>,
 }
 
 pub struct Toast {
@@ -99,7 +116,6 @@ pub struct UiState {
     pub add_dialog: Option<dialogs::AddDialog>,
     pub settings: Option<Settings>,
     pub toast: Option<Toast>,
-    pub renaming: Option<(u64, String)>,
     pub translucent: bool,
     pub focus_tab: Option<Tab>,
     pub demo: bool,
@@ -113,6 +129,29 @@ pub struct UiState {
     pub tutorial_never: bool,
     pub show_keys: bool,
     pub clipboard: Option<crate::model::Item>,
+    pub settings_ui: settings::SettingsUi,
+    pub confirm: Option<actions::Confirm>,
+    pub auto_recording: bool,
+    pub projectors: Vec<Projector>,
+    pub rename: Option<menus::Rename>,
+    pub filters_for: Option<u64>,
+    pub filter_sel: Option<u64>,
+    pub filter_clipboard: Vec<crate::model::VideoFilter>,
+    pub selected_group: Option<u64>,
+    /// In diesem Bild gewünschte Breite von Vorschau und Studio-Vorschau (echte Pixel).
+    pub want_preview_w: u32,
+    pub want_studio_w: u32,
+    pub preview_hovered: bool,
+    pub preview_hovered_prev: bool,
+    pub hotkeys: Vec<crate::hotkeys::Binding>,
+    pub selected_transition_edit: Option<u64>,
+    pub on_air_fullscreen_toggle: bool,
+    pub show_ram: bool,
+    pub mixer_layout: crate::model::MixerLayout,
+    /// Quelle unter dem Mauszeiger beim letzten Rechtsklick in die Vorschau.
+    pub ctx_item: Option<u64>,
+    /// Tastenkürzel, die in einem Nebenfenster (ON AIR) gedrückt wurden.
+    pub pending_actions: Vec<crate::hotkeys::Action>,
     pub net: Arc<crate::net::Net>,
     pub share: Option<dialogs::ShareDialog>,
     pub collab_name: String,
@@ -122,6 +161,16 @@ pub struct UiState {
 }
 
 impl UiState {
+    /// Anzeige des Tastenkürzels einer Aktion (für Menüs).
+    pub fn key_label(&self, a: crate::hotkeys::Action) -> String {
+        let c = crate::hotkeys::combo_for(&self.hotkeys, a);
+        if c.key.is_empty() {
+            String::new()
+        } else {
+            c.label()
+        }
+    }
+
     pub fn toast(&mut self, text: impl Into<String>, error: bool) {
         self.toast = Some(Toast { text: text.into(), error, at: Instant::now() });
     }
@@ -179,6 +228,7 @@ impl App {
             *shared.studio_scene.lock() = shared.project.read().scenes.get(1).map(|s| s.id);
         }
         let rev = shared.rev();
+        let initial_hotkeys = shared.project.read().settings.hotkeys.clone();
         let hide_tutorial = shared.project.read().settings.hide_tutorial
             || (std::env::var("KLARSICHT_DEMO").is_ok() && std::env::var("KLARSICHT_TUTORIAL").is_err());
         Self {
@@ -192,7 +242,6 @@ impl App {
                 add_dialog: None,
                 settings: None,
                 toast: None,
-                renaming: None,
                 translucent,
                 focus_tab: std::env::var("KLARSICHT_FOCUS").ok().and_then(|f| Tab::ALL.into_iter().find(|t| format!("{t:?}") == f)),
                 demo: std::env::var("KLARSICHT_DEMO").is_ok(),
@@ -212,6 +261,26 @@ impl App {
                 tutorial_never: hide_tutorial,
                 show_keys: false,
                 clipboard: None,
+                settings_ui: Default::default(),
+                confirm: None,
+                auto_recording: false,
+                projectors: vec![],
+                rename: None,
+                filters_for: None,
+                filter_sel: None,
+                filter_clipboard: vec![],
+                selected_group: None,
+                want_preview_w: 0,
+                want_studio_w: 0,
+                preview_hovered: false,
+                preview_hovered_prev: false,
+                hotkeys: initial_hotkeys,
+                selected_transition_edit: None,
+                on_air_fullscreen_toggle: false,
+                show_ram: true,
+                mixer_layout: Default::default(),
+                ctx_item: None,
+                pending_actions: vec![],
             },
             undo: vec![],
             redo: vec![],
@@ -270,7 +339,7 @@ impl App {
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(8.0, 6.0))), |ui| {
             ui.horizontal_centered(|ui| {
                 ui.add_space(130.0);
-                ui.menu_button(egui::RichText::new("Datei ▾").color(glass::dim()), |ui| {
+                ui.menu_button(egui::RichText::new("Datei").color(glass::dim()), |ui| {
                     if ui.button("Als OBS-Szenensammlung exportieren …").clicked() {
                         dialogs::export_obs(&self.shared, &mut self.st);
                         ui.close();
@@ -293,7 +362,7 @@ impl App {
                         ui.close();
                     }
                 });
-                let menu = ui.menu_button(egui::RichText::new("Ansicht ▾").color(glass::dim()), |ui| {
+                let menu = ui.menu_button(egui::RichText::new("Ansicht").color(glass::dim()), |ui| {
                     ui.label(egui::RichText::new("Panels einblenden").color(glass::dim()).size(11.0));
                     for tab in Tab::ALL {
                         let open = self.dock.find_tab(&tab).is_some();
@@ -318,7 +387,7 @@ impl App {
                     ui.label(egui::RichText::new("Tipp: Reiter an den Rand ziehen,\num ein Panel links, rechts, oben\noder unten anzudocken.").size(11.0).color(glass::dim()));
                 });
                 let _ = menu;
-                ui.menu_button(egui::RichText::new("Hilfe ▾").color(glass::dim()), |ui| {
+                ui.menu_button(egui::RichText::new("Hilfe").color(glass::dim()), |ui| {
                     if ui.button("Einführung").clicked() {
                         self.st.tutorial = Some(0);
                         ui.close();
@@ -346,7 +415,7 @@ impl App {
                 glass::rim(painter, pill, 13);
                 let mut x = pill.left() + 14.0;
                 let t = ctx.input(|i| i.time);
-                let blink = ((t * 2.0).sin() * 0.5 + 0.5) as f32;
+                let blink = if glass::reduce_motion() { 1.0 } else { ((t * 2.0).sin() * 0.5 + 0.5) as f32 };
                 if rec {
                     painter.circle_filled(Pos2::new(x + 4.0, pill.center().y), 4.5, glass::with_alpha(glass::REC, (140.0 + 115.0 * blink) as u8));
                     painter.text(Pos2::new(x + 13.0, pill.center().y), Align2::LEFT_CENTER, "REC", FontId::proportional(11.5), glass::REC);
@@ -362,13 +431,16 @@ impl App {
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    window_button(ui, "✕", glass::REC, || ctx.send_viewport_cmd(egui::ViewportCommand::Close));
+                    window_button(ui, icons::Icon::Close, glass::REC, || ctx.send_viewport_cmd(egui::ViewportCommand::Close));
                     let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                    window_button(ui, if max { "❐" } else { "☐" }, glass::accent(), || ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max)));
-                    window_button(ui, "—", glass::accent(), || ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)));
+                    window_button(ui, if max { icons::Icon::Restore } else { icons::Icon::Maximize }, glass::accent(), || ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max)));
+                    window_button(ui, icons::Icon::Minimize, glass::accent(), || ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)));
                     ui.add_space(10.0);
                     let mb = memory_stats::memory_stats().map(|m| m.physical_mem as f64 / 1_048_576.0).unwrap_or(0.0);
                     let txt = format!("RAM {mb:.0} MB");
+                    if !self.st.show_ram {
+                        return;
+                    }
                     let galley = ui.painter().layout_no_wrap(txt, FontId::proportional(12.0), glass::OK);
                     let (r, resp) = ui.allocate_exact_size(galley.size() + Vec2::new(20.0, 10.0), Sense::hover());
                     ui.painter().rect_filled(r, CornerRadius::same(11), glass::with_alpha(glass::OK, 22));
@@ -397,10 +469,10 @@ impl App {
             let nv = self.st.net.view.lock().clone();
             match nv.mode {
                 crate::net::Mode::Hosting => {
-                    ui.label(egui::RichText::new(format!("⇄ Gastgeber · {} verbunden", nv.peers.len())).size(11.5).color(glass::accent()));
+                    ui.label(egui::RichText::new(format!("Gastgeber · {} verbunden", nv.peers.len())).size(11.5).color(glass::accent()));
                 }
                 crate::net::Mode::Connected => {
-                    ui.label(egui::RichText::new(format!("⇄ verbunden mit {}", nv.host_name)).size(11.5).color(glass::accent()));
+                    ui.label(egui::RichText::new(format!("Verbunden mit {}", nv.host_name)).size(11.5).color(glass::accent()));
                 }
                 _ => {}
             }
@@ -416,120 +488,164 @@ impl App {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        use egui::Key;
+        use crate::hotkeys::Action as A;
+        // Während ein Dialog offen ist, keine Kürzel (die Dialoge behandeln Esc und Enter selbst).
+        if self.st.settings.is_some() || self.st.rename.is_some() || self.st.confirm.is_some() || self.st.tutorial.is_some() {
+            return;
+        }
         let typing = ctx.egui_wants_keyboard_input();
-        let (ctrl, shift) = ctx.input(|i| (i.modifiers.command, i.modifiers.shift));
-        let pressed = |k: Key| ctx.input(|i| i.key_pressed(k));
-        // Diese Kürzel gelten immer.
-        if pressed(Key::F1) {
-            self.st.show_keys = !self.st.show_keys;
-        }
-        if pressed(Key::F9) {
-            panels::toggle_recording(&self.shared, &mut self.st);
-        }
-        if pressed(Key::F10) {
-            panels::toggle_stream(&self.shared, &mut self.st);
-        }
-        if typing {
-            return;
-        }
-        if ctrl && pressed(Key::O) {
-            self.st.on_air_window = !self.st.on_air_window;
-        }
-        let keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
-        for (n, k) in keys.iter().enumerate() {
-            if ctrl && pressed(*k) {
-                on_air::cut_to(&self.shared, n);
+        let bindings = self.st.hotkeys.clone();
+        let fired: Vec<A> = ctx.input(|i| bindings.iter().filter(|b| b.combo.pressed(i)).map(|b| b.action).collect());
+        for a in fired {
+            if typing && !a.global() {
+                continue;
             }
+            self.do_action(ctx, a);
         }
-        if ctrl && pressed(Key::Num0) {
-            self.st.zoom = 1.0;
-            self.st.pan = Vec2::ZERO;
-        }
-        if ctrl && pressed(Key::M) {
-            let mut p = self.shared.project.write();
-            if let Some(t) = p.tracks.iter_mut().find(|t| matches!(t.kind, crate::model::TrackKind::Input { .. })) {
-                t.muted = !t.muted;
-                let msg = format!("{} {}", t.name, if t.muted { "stumm" } else { "an" });
-                drop(p);
-                self.shared.touch();
-                self.st.toast(msg, false);
-            }
-        }
-        if ctrl && shift && pressed(Key::S) {
-            self.shared.screenshot.store(true, std::sync::atomic::Ordering::Relaxed);
-            self.st.toast("Bildschirmfoto gespeichert (Aufnahmeordner)", false);
-            return;
-        }
-        if ctrl && pressed(Key::Z) {
-            self.undo_step(true);
-        }
-        if ctrl && (pressed(Key::Y) || (shift && pressed(Key::Z))) {
-            self.undo_step(false);
-        }
-        // Quellen-Kürzel wie in OBS
-        if let Some(id) = self.st.selected_item {
-            let (cw, ch) = {
-                let p = self.shared.project.read();
-                (p.settings.width as f32, p.settings.height as f32)
-            };
-            if ctrl && pressed(Key::C) {
-                self.st.clipboard = self.shared.project.write().find_item_mut(id).map(|i| i.clone());
-            }
-            if ctrl && pressed(Key::D) {
-                self.st.clipboard = self.shared.project.write().find_item_mut(id).map(|i| i.clone());
-                self.paste();
-            }
-            if ctrl && pressed(Key::E) {
-                self.st.focus_tab = Some(Tab::Properties);
-            }
-            let mut changed = false;
-            if let Some(it) = self.shared.project.write().find_item_mut(id) {
-                if ctrl && pressed(Key::F) {
-                    let sc = (cw / it.w).min(ch / it.h);
-                    it.w = (it.w * sc).round();
-                    it.h = (it.h * sc).round();
-                    it.x = ((cw - it.w) / 2.0).round();
-                    it.y = ((ch - it.h) / 2.0).round();
-                    changed = true;
-                }
-                if ctrl && !shift && pressed(Key::S) {
-                    it.x = 0.0;
-                    it.y = 0.0;
-                    it.w = cw;
-                    it.h = ch;
-                    changed = true;
-                }
-                if ctrl && pressed(Key::R) {
-                    it.crop = Default::default();
-                    it.opacity = 1.0;
-                    it.x = ((cw - it.w) / 2.0).round();
-                    it.y = ((ch - it.h) / 2.0).round();
-                    changed = true;
+        // Pfeiltasten verschieben die ausgewählte Quelle (fest, wie in OBS).
+        if !typing && self.st.preview_hovered_prev {
+            if let Some(id) = self.st.selected_item {
+                let (mut dx, mut dy) = (0.0, 0.0);
+                let step = if ctx.input(|i| i.modifiers.shift) { 10.0 } else { 1.0 };
+                ctx.input(|i| {
+                    if i.key_pressed(egui::Key::ArrowLeft) {
+                        dx -= step;
+                    }
+                    if i.key_pressed(egui::Key::ArrowRight) {
+                        dx += step;
+                    }
+                    if i.key_pressed(egui::Key::ArrowUp) {
+                        dy -= step;
+                    }
+                    if i.key_pressed(egui::Key::ArrowDown) {
+                        dy += step;
+                    }
+                });
+                if dx != 0.0 || dy != 0.0 {
+                    if let Some(it) = self.shared.project.write().find_item_mut(id) {
+                        it.x += dx;
+                        it.y += dy;
+                    }
+                    self.shared.touch();
                 }
             }
-            if changed {
-                self.shared.touch();
-            }
-        }
-        if ctrl && pressed(Key::V) {
-            self.paste();
         }
     }
 
-    fn paste(&mut self) {
-        let Some(mut it) = self.st.clipboard.clone() else { return };
-        let mut p = self.shared.project.write();
-        it.id = p.new_id();
-        it.x += 20.0;
-        it.y += 20.0;
-        let id = it.id;
-        if let Some(sc) = p.active_scene_mut() {
-            sc.items.push(it);
+    fn do_action(&mut self, ctx: &egui::Context, a: crate::hotkeys::Action) {
+        use crate::hotkeys::Action as A;
+        let s = self.shared.clone();
+        let sel = self.st.selected_item;
+        match a {
+            A::ToggleRecord => actions::toggle_recording(&s, &mut self.st),
+            A::ToggleStream => actions::toggle_stream(&s, &mut self.st),
+            A::Transition => {
+                // Leertaste über der Vorschau dient zum Verschieben des Ausschnitts.
+                if !self.st.preview_hovered_prev && s.studio_scene.lock().is_some() {
+                    on_air::take(&s);
+                }
+            }
+            A::LiveScene(n) => on_air::cut_to(&s, n as usize),
+            A::PreviewScene(n) => {
+                if self.st.on_air_window || self.dock.find_tab(&Tab::OnAir).is_some() {
+                    if self.st.direct_mode {
+                        on_air::cut_to(&s, n as usize);
+                    } else {
+                        on_air::set_preview(&s, n as usize);
+                    }
+                }
+            }
+            A::MuteMic | A::MuteDesktop => {
+                let want_mic = a == A::MuteMic;
+                let mut p = s.project.write();
+                if let Some(t) = p.tracks.iter_mut().find(|t| matches!(t.kind, crate::model::TrackKind::Input { .. }) == want_mic) {
+                    t.muted = !t.muted;
+                    let msg = format!("{} {}", t.name, if t.muted { "stumm" } else { "an" });
+                    drop(p);
+                    s.touch();
+                    self.st.toast(msg, false);
+                }
+            }
+            A::Screenshot => {
+                s.screenshot.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.st.toast("Bildschirmfoto gespeichert (Aufnahmeordner)", false);
+            }
+            A::Undo => self.undo_step(true),
+            A::Redo => self.undo_step(false),
+            A::Copy => {
+                if let Some(id) = sel {
+                    self.st.clipboard = s.project.write().find_item_mut(id).map(|i| i.clone());
+                }
+            }
+            A::Paste => menus::paste(&s, &mut self.st, false),
+            A::Duplicate => {
+                if let Some(id) = sel {
+                    self.st.clipboard = s.project.write().find_item_mut(id).map(|i| i.clone());
+                    menus::paste(&s, &mut self.st, true);
+                }
+            }
+            A::Delete => {
+                if let Some(id) = sel {
+                    actions::delete_items(&s, &mut self.st, vec![id]);
+                } else if let Some(g) = self.st.selected_group {
+                    actions::run(&s, &mut self.st, actions::Pending::DeleteGroup(g));
+                    self.st.selected_group = None;
+                }
+            }
+            A::Rename => {
+                if let Some(id) = sel {
+                    let name = s.project.write().find_item_mut(id).map(|i| i.name.clone()).unwrap_or_default();
+                    self.st.rename = Some(menus::Rename { target: menus::RenameTarget::Item(id), text: name });
+                } else if let Some(sc) = s.project.read().active_scene() {
+                    self.st.rename = Some(menus::Rename { target: menus::RenameTarget::Scene(sc.id), text: sc.name.clone() });
+                }
+            }
+            A::FitScreen | A::Stretch | A::ResetTransform => {
+                if let Some(id) = sel {
+                    let mut p = s.project.write();
+                    let (cw, ch) = (p.settings.width as f32, p.settings.height as f32);
+                    if let Some(it) = p.find_item_mut(id) {
+                        match a {
+                            A::FitScreen => menus::fit(it, cw, ch),
+                            A::Stretch => {
+                                it.x = 0.0;
+                                it.y = 0.0;
+                                it.w = cw;
+                                it.h = ch;
+                            }
+                            _ => {
+                                it.crop = Default::default();
+                                it.rotation = 0;
+                                it.flip_h = false;
+                                it.flip_v = false;
+                                it.opacity = 1.0;
+                                it.x = ((cw - it.w) / 2.0).round();
+                                it.y = ((ch - it.h) / 2.0).round();
+                            }
+                        }
+                    }
+                    drop(p);
+                    s.touch();
+                }
+            }
+            A::Properties => self.st.focus_tab = Some(Tab::Properties),
+            A::Filters => self.st.filters_for = sel,
+            A::OnAir => self.st.on_air_window = !self.st.on_air_window,
+            A::Fullscreen => {
+                if self.st.on_air_window {
+                    self.st.on_air_fullscreen_toggle = true;
+                } else {
+                    let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
+                }
+            }
+            A::ZoomReset => {
+                self.st.zoom = 1.0;
+                self.st.pan = Vec2::ZERO;
+            }
+            A::Help => self.st.show_keys = !self.st.show_keys,
+            A::Settings => self.st.settings = Some(s.project.read().settings.clone()),
         }
-        drop(p);
-        self.shared.touch();
-        self.st.selected_item = Some(id);
     }
 
     /// Verlauf für Rückgängig/Wiederholen (nur Szenen und Quellen).
@@ -616,33 +732,51 @@ fn hms(s: u64) -> String {
     format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
 }
 
-fn window_button(ui: &mut egui::Ui, icon: &str, hover: Color32, on_click: impl FnOnce()) {
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(34.0, 26.0), Sense::click());
+fn window_button(ui: &mut egui::Ui, icon: icons::Icon, hover: Color32, on_click: impl FnOnce()) {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(36.0, 28.0), Sense::click());
     let p = ui.painter();
     if resp.hovered() {
-        p.rect_filled(r, CornerRadius::same(8), glass::with_alpha(hover, 70));
+        p.rect_filled(r, CornerRadius::same(8), glass::with_alpha(hover, 90));
     }
-    p.text(r.center(), Align2::CENTER_CENTER, icon, FontId::proportional(13.0), if resp.hovered() { Color32::WHITE } else { glass::dim() });
+    let col = if resp.hovered() { Color32::WHITE } else { glass::dim() };
+    icons::paint(p, Rect::from_center_size(r.center(), Vec2::splat(14.0)), icon, col);
     if resp.clicked() {
         on_click();
     }
 }
 
 fn load_system_font(ctx: &egui::Context) {
-    let candidates = [
+    let main = [
         "C:\\Windows\\Fonts\\SegUIVar.ttf",
         "C:\\Windows\\Fonts\\segoeui.ttf",
         "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     ];
-    if let Some(data) = candidates.iter().find_map(|p| std::fs::read(p).ok()) {
-        let mut fonts = egui::FontDefinitions::default();
+    // Ersatzschriften für Zeichen, die der Hauptschrift fehlen (Pfeile, Symbole, Häkchen).
+    let fallback = [
+        "C:\\Windows\\Fonts\\seguisym.ttf",
+        "C:\\Windows\\Fonts\\arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ];
+    let mut fonts = egui::FontDefinitions::default();
+    if let Some(data) = main.iter().find_map(|p| std::fs::read(p).ok()) {
         fonts.font_data.insert("system".into(), Arc::new(egui::FontData::from_owned(data)));
         if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
             f.insert(0, "system".into());
         }
-        ctx.set_fonts(fonts);
     }
+    for (i, p) in fallback.iter().enumerate() {
+        if let Ok(data) = std::fs::read(p) {
+            let name = format!("fallback{i}");
+            fonts.font_data.insert(name.clone(), Arc::new(egui::FontData::from_owned(data)));
+            for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                if let Some(f) = fonts.families.get_mut(&fam) {
+                    f.push(name.clone());
+                }
+            }
+        }
+    }
+    ctx.set_fonts(fonts);
 }
 
 impl eframe::App for App {
@@ -656,11 +790,23 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let want_light = self.shared.project.read().settings.light;
-        if want_light != glass::is_light() {
+        let (want_light, look, hotkeys_now) = {
+            let p = self.shared.project.read();
+            (p.settings.light, p.settings.look.clone(), p.settings.hotkeys.clone())
+        };
+        if want_light != glass::is_light() || look.high_contrast != glass::high_contrast() {
             glass::set_light(want_light);
+            glass::set_high_contrast(look.high_contrast);
             glass::apply_theme(&ctx);
         }
+        glass::set_reduce_motion(look.reduce_motion);
+        if (ctx.zoom_factor() - look.ui_scale).abs() > 0.001 {
+            ctx.set_zoom_factor(look.ui_scale);
+        }
+        self.st.hotkeys = hotkeys_now;
+        self.st.show_ram = look.show_ram;
+        self.st.mixer_layout = look.mixer;
+        self.st.preview_hovered = false;
         let full = ctx.content_rect();
         glass::background(ui.painter(), full, self.st.translucent, ctx.input(|i| i.time));
         self.handle_keys(&ctx);
@@ -693,6 +839,8 @@ impl eframe::App for App {
         }
 
         dialogs::show(&ctx, &self.shared, &mut self.st);
+        settings::show(&ctx, &self.shared, &mut self.st);
+        actions::confirm_dialog(&ctx, &self.shared, &mut self.st);
         help::tutorial(&ctx, &self.shared, &mut self.st);
         help::shortcuts(&ctx, &mut self.st);
 
@@ -709,17 +857,36 @@ impl eframe::App for App {
                     egui::CentralPanel::no_frame().show(ui, |ui| {
                         egui::Frame::new().inner_margin(16.0).show(ui, |ui| on_air::show(ui, &shared, st));
                     });
-                    on_air::keys(ui.ctx(), &shared, st);
+                    // Tastenkürzel im ON-AIR-Fenster einsammeln, ausgeführt wird danach im Hauptfenster.
+                    if !ui.ctx().egui_wants_keyboard_input() {
+                        let bindings = st.hotkeys.clone();
+                        let fired: Vec<crate::hotkeys::Action> = ui.input(|i| bindings.iter().filter(|b| b.combo.pressed(i)).map(|b| b.action).collect());
+                        st.pending_actions.extend(fired);
+                    }
+                    if st.on_air_fullscreen_toggle {
+                        st.on_air_fullscreen_toggle = false;
+                        let fs = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
+                    }
                     if ui.input(|i| i.viewport().close_requested()) || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         st.on_air_window = false;
                     }
                 },
             );
         }
-        if self.st.on_air_visible && !self.st.on_air_window {
-            // ON AIR als Reiter im Hauptfenster: Leertaste/Zahlen gelten, wenn die Vorschau nicht bearbeitet wird.
-            on_air::keys(&ctx, &self.shared, &mut self.st);
+        for a in std::mem::take(&mut self.st.pending_actions) {
+            self.do_action(&ctx, a);
         }
+        projector::show_all(&ctx, &self.shared, &mut self.st);
+        filters::show(&ctx, &self.shared, &mut self.st);
+        menus::rename_dialog(&ctx, &self.shared, &mut self.st);
+        // Vorschaugrößen an den Compositor melden (größte angezeigte Größe gewinnt).
+        let pw = if self.st.want_preview_w == 0 { 1280 } else { self.st.want_preview_w };
+        self.shared.preview_target.store(pw, std::sync::atomic::Ordering::Relaxed);
+        self.shared.studio_target.store(if self.st.want_studio_w == 0 { 960 } else { self.st.want_studio_w }, std::sync::atomic::Ordering::Relaxed);
+        self.st.want_preview_w = 0;
+        self.st.want_studio_w = 0;
+        self.st.preview_hovered_prev = self.st.preview_hovered;
         // Vorschauszene nur rendern, solange ON AIR zu sehen ist (spart Rechenzeit).
         if !self.st.on_air_visible {
             *self.shared.studio_scene.lock() = None;

@@ -107,6 +107,11 @@ pub struct Shared {
     pub preview_full: std::sync::atomic::AtomicBool,
     /// Fortschritt eines laufenden Übergangs (0..1).
     pub transition_progress: Mutex<Option<f32>>,
+    /// Übergang für den nächsten Szenenwechsel (z. B. in ON AIR gewählt).
+    pub next_transition: Mutex<Option<crate::model::Transition>>,
+    /// Gewünschte Breite der Vorschau und der Studio-Vorschau in echten Bildschirmpixeln.
+    pub preview_target: std::sync::atomic::AtomicU32,
+    pub studio_target: std::sync::atomic::AtomicU32,
     /// Bildschirmfoto der Ausgabe anfordern.
     pub screenshot: std::sync::atomic::AtomicBool,
 }
@@ -129,6 +134,9 @@ impl Shared {
             preview_full: std::sync::atomic::AtomicBool::new(false),
             transition_progress: Mutex::new(None),
             screenshot: std::sync::atomic::AtomicBool::new(false),
+            next_transition: Mutex::new(None),
+            preview_target: std::sync::atomic::AtomicU32::new(1280),
+            studio_target: std::sync::atomic::AtomicU32::new(960),
         })
     }
 

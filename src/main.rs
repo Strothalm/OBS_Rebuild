@@ -5,6 +5,7 @@
 mod audio;
 mod compositor;
 mod exchange;
+mod hotkeys;
 mod model;
 mod net;
 mod output;
@@ -12,6 +13,7 @@ mod shared;
 mod sources;
 mod storage;
 mod ui;
+mod vfx;
 
 fn main() -> eframe::Result {
     let project = storage::load_project();

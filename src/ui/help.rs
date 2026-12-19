@@ -118,47 +118,6 @@ pub fn tutorial(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
     }
 }
 
-pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
-    (
-        "Senden",
-        &[
-            ("F9", "Aufnahme starten / beenden"),
-            ("F10", "Stream starten / beenden"),
-            ("Strg+1 … 9", "Szene sofort live schalten"),
-            ("1 … 9", "Szene in die Vorschau legen (ON AIR)"),
-            ("Leertaste / Enter", "Übergang: Vorschau live schalten (ON AIR)"),
-            ("Strg+M", "Erstes Mikrofon stumm / laut"),
-            ("Strg+Umschalt+S", "Bildschirmfoto der Ausgabe speichern"),
-        ],
-    ),
-    (
-        "Quellen bearbeiten",
-        &[
-            ("Pfeiltasten", "Ausgewählte Quelle um 1 px verschieben (mit Umschalt 10 px)"),
-            ("Entf", "Quelle entfernen"),
-            ("Strg+C / Strg+V", "Quelle kopieren / einfügen"),
-            ("Strg+D", "Quelle duplizieren"),
-            ("Strg+F", "An Leinwand anpassen"),
-            ("Strg+S", "Auf Leinwand strecken"),
-            ("Strg+R", "Transformation zurücksetzen (zentrieren)"),
-            ("Strg+E", "Eigenschaften öffnen"),
-            ("Strg+Z / Strg+Y", "Rückgängig / Wiederholen"),
-            ("Umschalt + Ziehen", "Seitenverhältnis frei ändern"),
-        ],
-    ),
-    (
-        "Ansicht",
-        &[
-            ("Strg + Mausrad", "In die Vorschau zoomen (nur für dich)"),
-            ("Mittlere Maustaste / Leertaste + Ziehen", "Ausschnitt verschieben"),
-            ("Strg+0", "Ganze Vorschau zeigen"),
-            ("Strg+O", "ON-AIR-Fenster öffnen / schließen"),
-            ("F11", "ON AIR als Vollbild"),
-            ("F1", "Diese Übersicht"),
-        ],
-    ),
-];
-
 pub fn shortcuts(ctx: &egui::Context, st: &mut UiState) {
     if !st.show_keys {
         return;
@@ -167,17 +126,50 @@ pub fn shortcuts(ctx: &egui::Context, st: &mut UiState) {
     super::dialogs::glass_window("Tastenkürzel").order(egui::Order::Foreground).show(ctx, |ui| {
         ui.set_width(560.0);
         egui::ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
-            for (group, list) in SHORTCUTS {
-                glass::section_label(ui, group);
-                egui::Grid::new(*group).num_columns(2).spacing([18.0, 5.0]).striped(false).show(ui, |ui| {
-                    for (k, what) in *list {
-                        ui.label(RichText::new(*k).monospace().strong());
-                        ui.label(*what);
+            let mut groups: Vec<&str> = vec![];
+            for a in crate::hotkeys::all_actions() {
+                if !groups.contains(&a.group()) {
+                    groups.push(a.group());
+                }
+            }
+            for g in groups {
+                glass::section_label(ui, g);
+                egui::Grid::new(g).num_columns(2).spacing([18.0, 5.0]).show(ui, |ui| {
+                    for a in crate::hotkeys::all_actions().into_iter().filter(|a| a.group() == g) {
+                        let k = st.key_label(a);
+                        if k.is_empty() {
+                            continue;
+                        }
+                        ui.label(RichText::new(k).monospace().strong());
+                        ui.label(a.label());
+                        ui.end_row();
+                    }
+                    if g == "Quellen bearbeiten" {
+                        ui.label(RichText::new("Pfeiltasten").monospace().strong());
+                        ui.label("Quelle um 1 px verschieben (mit Umschalt 10 px)");
+                        ui.end_row();
+                        ui.label(RichText::new("Umschalt + Ziehen").monospace().strong());
+                        ui.label("Seitenverhältnis frei ändern");
+                        ui.end_row();
+                        ui.label(RichText::new("Alt + Ziehen").monospace().strong());
+                        ui.label("Ohne Einrasten verschieben");
+                        ui.end_row();
+                        ui.label(RichText::new("Strg + Klick").monospace().strong());
+                        ui.label("Einzelne Quelle in einer Gruppe auswählen");
+                        ui.end_row();
+                    }
+                    if g == "Ansicht" {
+                        ui.label(RichText::new("Strg + Mausrad").monospace().strong());
+                        ui.label("In die Vorschau zoomen (nur für dich)");
+                        ui.end_row();
+                        ui.label(RichText::new("Leertaste + Ziehen").monospace().strong());
+                        ui.label("Ausschnitt verschieben");
                         ui.end_row();
                     }
                 });
                 ui.add_space(8.0);
             }
+            ui.label(RichText::new("Belegung ändern: Datei → Einstellungen → Hotkeys").size(11.0).color(glass::dim()));
         });
         if glass::button(ui, &st.tex, "Schließen", None, false, 100.0).clicked() {
             open = false;

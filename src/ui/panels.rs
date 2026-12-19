@@ -5,7 +5,6 @@ use super::icons::{self, Icon};
 use super::{Drag, DragMode, Tab, UiState};
 use crate::audio::dsp;
 use crate::model::{Character, Fx, SourceKind, Track};
-use crate::output;
 use crate::shared::Shared;
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 use egui_dock::TabViewer;
@@ -93,6 +92,7 @@ impl TabViewer for Viewer<'_> {
             Tab::Stats => stats(ui, self.s),
             Tab::Collab => collab(ui, self.s, self.st),
             Tab::OnAir => super::on_air::show(ui, self.s, self.st),
+            Tab::Transitions => transitions(ui, self.s, self.st),
         }
     }
 }
@@ -100,9 +100,9 @@ impl TabViewer for Viewer<'_> {
 // ---------------------------------------------------------------- Vorschau
 
 fn preview(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
-    let (cw, ch) = {
+    let (cw, ch, snap_cfg) = {
         let p = s.project.read();
-        (p.settings.width as f32, p.settings.height as f32)
+        (p.settings.width as f32, p.settings.height as f32, p.settings.general.clone())
     };
     {
         let pv = s.preview.lock();
@@ -117,6 +117,9 @@ fn preview(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
     }
     let avail = ui.available_rect_before_wrap();
     let resp = ui.allocate_rect(avail, Sense::click_and_drag());
+    if resp.hovered() || resp.dragged() {
+        st.preview_hovered = true;
+    }
 
     // --- Zoom (nur Ansicht, die Ausgabe bleibt unverändert)
     let fit = (avail.width() / cw).min(avail.height() / ch);
@@ -126,14 +129,14 @@ fn preview(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
         if (factor - 1.0).abs() > 1e-4 {
             let old = st.zoom;
             st.zoom = (st.zoom * factor.powf(0.6)).clamp(1.0, 12.0);
-            // Um den Mauszeiger zoomen.
             if let Some(pos) = pos {
                 let rel = pos - avail.center() - st.pan;
                 st.pan -= rel * (st.zoom / old - 1.0);
             }
         }
     }
-    let panning = resp.dragged_by(egui::PointerButton::Middle) || (resp.dragged_by(egui::PointerButton::Primary) && ui.input(|i| i.key_down(egui::Key::Space)));
+    let space = ui.input(|i| i.key_down(egui::Key::Space));
+    let panning = resp.dragged_by(egui::PointerButton::Middle) || (resp.dragged_by(egui::PointerButton::Primary) && space);
     if panning {
         st.pan += resp.drag_delta();
     }
@@ -142,51 +145,99 @@ fn preview(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
     }
     let scale = fit * st.zoom;
     let size = Vec2::new(cw * scale, ch * scale);
-    // Ausschnitt nicht aus dem Bild schieben.
     let max_pan = ((size - avail.size()) / 2.0).max(Vec2::ZERO);
     st.pan = st.pan.clamp(-max_pan, max_pan);
     let img_rect = Rect::from_center_size(avail.center() + st.pan, size);
-    s.preview_full.store(st.zoom > 1.01, std::sync::atomic::Ordering::Relaxed);
+    // Vorschau in genau der angezeigten Größe anfordern (echte Bildschirmpixel), dann ist sie scharf.
+    let ppp = ui.ctx().pixels_per_point();
+    if st.zoom > 1.01 {
+        s.preview_full.store(true, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        s.preview_full.store(false, std::sync::atomic::Ordering::Relaxed);
+        st.want_preview_w = st.want_preview_w.max((size.x * ppp).round() as u32);
+    }
     let p = ui.painter().with_clip_rect(avail);
     let p = &p;
-    p.add(egui::epaint::Shadow { offset: [0, 12], blur: 34, spread: 0, color: Color32::from_black_alpha(140) }.as_shape(img_rect, CornerRadius::same(6)));
+    p.add(egui::epaint::Shadow { offset: [0, 12], blur: 34, spread: 0, color: Color32::from_black_alpha(140) }.as_shape(img_rect, CornerRadius::same(4)));
+    // Auf ganze Pixel legen, damit nichts verwischt.
+    let snapped = Rect::from_min_size((img_rect.min.to_vec2() * ppp).round().to_pos2() / ppp, img_rect.size());
     if let Some(t) = &st.preview_tex {
-        p.add(egui::epaint::RectShape::filled(img_rect, CornerRadius::same(6), Color32::WHITE).with_texture(t.id(), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))));
+        p.image(t.id(), snapped, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
     } else {
-        p.rect_filled(img_rect, CornerRadius::same(6), Color32::BLACK);
+        p.rect_filled(img_rect, CornerRadius::ZERO, Color32::BLACK);
     }
-    p.rect_stroke(img_rect, CornerRadius::same(6), Stroke::new(1.0, glass::fg(30)), StrokeKind::Outside);
+    p.rect_stroke(img_rect, CornerRadius::ZERO, Stroke::new(1.0, glass::fg(30)), StrokeKind::Outside);
 
     let to_canvas = |pos: Pos2| Pos2::new((pos.x - img_rect.left()) / scale, (pos.y - img_rect.top()) / scale);
     let to_screen = |x: f32, y: f32| Pos2::new(img_rect.left() + x * scale, img_rect.top() + y * scale);
 
-    let items = s.project.read().active_scene().map(|sc| sc.items.clone()).unwrap_or_default();
-    let handle_hit = |item: &crate::model::Item, pos: Pos2| -> Option<usize> {
-        let corners = [to_screen(item.x, item.y), to_screen(item.x + item.w, item.y), to_screen(item.x + item.w, item.y + item.h), to_screen(item.x, item.y + item.h)];
+    let scene = s.project.read().active_scene().cloned().unwrap_or_else(|| crate::model::Scene::new(0, String::new()));
+    let items = &scene.items;
+    let handle_hit = |r: [f32; 4], pos: Pos2| -> Option<usize> {
+        let corners = [to_screen(r[0], r[1]), to_screen(r[0] + r[2], r[1]), to_screen(r[0] + r[2], r[1] + r[3]), to_screen(r[0], r[1] + r[3])];
         corners.iter().position(|c| c.distance(pos) < 10.0)
     };
+    // Umriss einer Gruppe (alle sichtbaren Mitglieder).
+    let group_rect = |gid: u64| -> Option<[f32; 4]> {
+        let m: Vec<&crate::model::Item> = items.iter().filter(|i| i.group == Some(gid)).collect();
+        if m.is_empty() {
+            return None;
+        }
+        let x0 = m.iter().map(|i| i.x).fold(f32::MAX, f32::min);
+        let y0 = m.iter().map(|i| i.y).fold(f32::MAX, f32::min);
+        let x1 = m.iter().map(|i| i.x + i.w).fold(f32::MIN, f32::max);
+        let y1 = m.iter().map(|i| i.y + i.h).fold(f32::MIN, f32::max);
+        Some([x0, y0, x1 - x0, y1 - y0])
+    };
+    let hit_at = |c: Pos2| {
+        items
+            .iter()
+            .rev()
+            .find(|i| scene.item_visible(i) && !matches!(i.kind, SourceKind::Color { .. }) && c.x >= i.x && c.x <= i.x + i.w && c.y >= i.y && c.y <= i.y + i.h)
+            .or_else(|| items.iter().rev().find(|i| scene.item_visible(i) && c.x >= i.x && c.x <= i.x + i.w && c.y >= i.y && c.y <= i.y + i.h && i.w < cw))
+            .cloned()
+    };
 
-    // Auswahl und Ziehen beginnen.
-    let pan_mode = ui.input(|i| i.key_down(egui::Key::Space)) || resp.dragged_by(egui::PointerButton::Middle);
+    // --- Auswahl und Ziehen beginnen
+    let pan_mode = space || resp.dragged_by(egui::PointerButton::Middle);
+    let ctrl = ui.input(|i| i.modifiers.command);
     if (resp.drag_started_by(egui::PointerButton::Primary) || resp.clicked()) && !pan_mode {
         if let Some(pos) = resp.interact_pointer_pos() {
             let c = to_canvas(pos);
-            let sel = st.selected_item.and_then(|id| items.iter().find(|i| i.id == id));
             let mut started = false;
-            if let Some(item) = sel {
-                if !item.locked {
-                    if let Some(corner) = handle_hit(item, pos) {
-                        st.drag = Some(Drag { item: item.id, mode: DragMode::Resize(corner), start_canvas: c, orig: [item.x, item.y, item.w, item.h] });
+            // Ziehen an einer Ecke der ausgewählten Quelle = Größe ändern.
+            if let Some(item) = st.selected_item.and_then(|id| items.iter().find(|i| i.id == id)) {
+                if !scene.item_locked(item) {
+                    if let Some(corner) = handle_hit([item.x, item.y, item.w, item.h], pos) {
+                        st.drag = Some(Drag { item: item.id, mode: DragMode::Resize(corner), start_canvas: c, orig: [item.x, item.y, item.w, item.h], members: vec![] });
                         started = true;
                     }
                 }
             }
             if !started {
-                let hit = items.iter().rev().find(|i| i.visible && !matches!(i.kind, SourceKind::Color { .. }) && c.x >= i.x && c.x <= i.x + i.w && c.y >= i.y && c.y <= i.y + i.h);
-                st.selected_item = hit.map(|i| i.id);
-                if let Some(i) = hit {
-                    if !i.locked && resp.drag_started() {
-                        st.drag = Some(Drag { item: i.id, mode: DragMode::Move, start_canvas: c, orig: [i.x, i.y, i.w, i.h] });
+                let hit = hit_at(c);
+                match hit {
+                    // Klick auf eine Quelle in einer Gruppe wählt die Gruppe (mit Strg die Quelle selbst).
+                    Some(i) if i.group.is_some() && !ctrl => {
+                        let gid = i.group.unwrap();
+                        st.selected_group = Some(gid);
+                        st.selected_item = None;
+                        let locked = scene.groups.iter().any(|g| g.id == gid && g.locked);
+                        if !locked && resp.drag_started() {
+                            let members = items.iter().filter(|m| m.group == Some(gid) && !m.locked).map(|m| (m.id, m.x, m.y)).collect();
+                            st.drag = Some(Drag { item: i.id, mode: DragMode::Move, start_canvas: c, orig: [i.x, i.y, i.w, i.h], members });
+                        }
+                    }
+                    Some(i) => {
+                        st.selected_item = Some(i.id);
+                        st.selected_group = None;
+                        if !scene.item_locked(&i) && resp.drag_started() {
+                            st.drag = Some(Drag { item: i.id, mode: DragMode::Move, start_canvas: c, orig: [i.x, i.y, i.w, i.h], members: vec![] });
+                        }
+                    }
+                    None => {
+                        st.selected_item = None;
+                        st.selected_group = None;
                     }
                 }
             }
@@ -197,38 +248,87 @@ fn preview(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
             let c = to_canvas(pos);
             let (dx, dy) = (c.x - d.start_canvas.x, c.y - d.start_canvas.y);
             let [ox, oy, ow, oh] = d.orig;
-            let snap = 10.0 / scale;
             let free = ui.input(|i| i.modifiers.shift);
+            let snapping = snap_cfg.snap && !ui.input(|i| i.modifiers.alt);
+            let snap = snap_cfg.snap_px / scale;
+            // Ziele für das Einrasten: Ränder, Mitte und Kanten anderer Quellen.
+            let mut xs: Vec<f32> = vec![];
+            let mut ys: Vec<f32> = vec![];
+            if snap_cfg.snap_edges {
+                xs.extend([0.0, cw]);
+                ys.extend([0.0, ch]);
+            }
+            if snap_cfg.snap_center {
+                xs.push(cw / 2.0);
+                ys.push(ch / 2.0);
+            }
+            if snap_cfg.snap_sources {
+                let moving: Vec<u64> = if d.members.is_empty() { vec![d.item] } else { d.members.iter().map(|m| m.0).collect() };
+                for o in items.iter().filter(|o| !moving.contains(&o.id) && scene.item_visible(o) && o.w < cw) {
+                    xs.extend([o.x, o.x + o.w]);
+                    ys.extend([o.y, o.y + o.h]);
+                }
+            }
+            let snap_val = |edges: [f32; 3], targets: &[f32]| -> f32 {
+                let mut best: Option<f32> = None;
+                for e in edges {
+                    for t in targets {
+                        let dd = t - e;
+                        if dd.abs() < snap && best.is_none_or(|b| dd.abs() < b.abs()) {
+                            best = Some(dd);
+                        }
+                    }
+                }
+                best.unwrap_or(0.0)
+            };
             let mut pr = s.project.write();
-            if let Some(it) = pr.find_item_mut(d.item) {
-                match d.mode {
-                    DragMode::Move => {
+            match d.mode {
+                DragMode::Move if !d.members.is_empty() => {
+                    // Ganze Gruppe verschieben.
+                    let gid = items.iter().find(|i| i.id == d.item).and_then(|i| i.group);
+                    let bounds = gid.and_then(|g| group_rect(g));
+                    let (mut ddx, mut ddy) = (dx, dy);
+                    if let (true, Some(b)) = (snapping, bounds) {
+                        // Bewegung relativ zur Startlage der Gruppe einrasten.
+                        let first = items.iter().find(|i| i.id == d.members[0].0);
+                        let shift = first.map(|f| (f.x - d.members[0].1, f.y - d.members[0].2)).unwrap_or((0.0, 0.0));
+                        let (bx, by) = (b[0] - shift.0 + dx, b[1] - shift.1 + dy);
+                        ddx += snap_val([bx, bx + b[2], bx + b[2] / 2.0], &xs);
+                        ddy += snap_val([by, by + b[3], by + b[3] / 2.0], &ys);
+                    }
+                    for (mid, mx, my) in &d.members {
+                        if let Some(it) = pr.find_item_mut(*mid) {
+                            it.x = (mx + ddx).round();
+                            it.y = (my + ddy).round();
+                        }
+                    }
+                }
+                DragMode::Move => {
+                    if let Some(it) = pr.find_item_mut(d.item) {
                         let mut x = ox + dx;
                         let mut y = oy + dy;
-                        for (edge, target) in [(x, 0.0), (x + ow, cw), (x + ow / 2.0, cw / 2.0)] {
-                            if (edge - target).abs() < snap {
-                                x += target - edge;
-                                break;
-                            }
-                        }
-                        for (edge, target) in [(y, 0.0), (y + oh, ch), (y + oh / 2.0, ch / 2.0)] {
-                            if (edge - target).abs() < snap {
-                                y += target - edge;
-                                break;
-                            }
+                        if snapping {
+                            x += snap_val([x, x + ow, x + ow / 2.0], &xs);
+                            y += snap_val([y, y + oh, y + oh / 2.0], &ys);
                         }
                         it.x = x.round();
                         it.y = y.round();
                     }
-                    DragMode::Resize(corner) => {
-                        // Gegenüberliegende Ecke bleibt fest.
+                }
+                DragMode::Resize(corner) => {
+                    if let Some(it) = pr.find_item_mut(d.item) {
                         let (ax, ay) = match corner {
                             0 => (ox + ow, oy + oh),
                             1 => (ox, oy + oh),
                             2 => (ox, oy),
                             _ => (ox + ow, oy),
                         };
-                        let (mut nw, mut nh) = ((c.x - ax).abs().max(8.0), (c.y - ay).abs().max(8.0));
+                        let (mut px, mut py) = (c.x, c.y);
+                        if snapping {
+                            px += snap_val([px, px, px], &xs);
+                            py += snap_val([py, py, py], &ys);
+                        }
+                        let (mut nw, mut nh) = ((px - ax).abs().max(8.0), (py - ay).abs().max(8.0));
                         if !free {
                             let aspect = ow / oh.max(1.0);
                             if nw / nh > aspect {
@@ -239,8 +339,8 @@ fn preview(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                         }
                         it.w = nw.round();
                         it.h = nh.round();
-                        it.x = if c.x < ax { ax - nw } else { ax }.round();
-                        it.y = if c.y < ay { ay - nh } else { ay }.round();
+                        it.x = if px < ax { ax - nw } else { ax }.round();
+                        it.y = if py < ay { ay - nh } else { ay }.round();
                     }
                 }
             }
@@ -252,48 +352,31 @@ fn preview(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
         st.drag = None;
     }
 
-    // Auswahlrahmen.
+    // --- Auswahlrahmen
+    let painter = ui.painter().with_clip_rect(avail);
+    let frame_box = |r: [f32; 4], col: Color32, handles: bool, label: String| {
+        let rr = Rect::from_min_max(to_screen(r[0], r[1]), to_screen(r[0] + r[2], r[1] + r[3]));
+        painter.rect_stroke(rr, CornerRadius::ZERO, Stroke::new(1.5, col), StrokeKind::Outside);
+        if handles {
+            for c in [rr.left_top(), rr.right_top(), rr.right_bottom(), rr.left_bottom()] {
+                painter.rect_filled(Rect::from_center_size(c, Vec2::splat(9.0)), CornerRadius::same(2), Color32::WHITE);
+                painter.rect_stroke(Rect::from_center_size(c, Vec2::splat(9.0)), CornerRadius::same(2), Stroke::new(1.0, col), StrokeKind::Outside);
+            }
+        }
+        let tp = Pos2::new(rr.left(), (rr.top() - 4.0).max(avail.top() + 12.0));
+        painter.text(tp, Align2::LEFT_BOTTOM, label, FontId::proportional(11.5), col);
+    };
     if let Some(item) = st.selected_item.and_then(|id| items.iter().find(|i| i.id == id)) {
-        let r = Rect::from_min_max(to_screen(item.x, item.y), to_screen(item.x + item.w, item.y + item.h));
-        let p = ui.painter().with_clip_rect(avail);
-        let col = if item.locked { glass::WARN } else { glass::accent() };
-        p.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.5, col), StrokeKind::Outside);
-        if !item.locked {
-            for c in [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()] {
-                p.rect_filled(Rect::from_center_size(c, Vec2::splat(9.0)), CornerRadius::same(2), Color32::WHITE);
-                p.rect_stroke(Rect::from_center_size(c, Vec2::splat(9.0)), CornerRadius::same(2), Stroke::new(1.0, col), StrokeKind::Outside);
-            }
-        }
-        let label = format!("{} · {}×{}", item.name, item.w as i32, item.h as i32);
-        let tp = Pos2::new(r.left(), (r.top() - 4.0).max(avail.top() + 12.0));
-        p.text(tp, Align2::LEFT_BOTTOM, label, FontId::proportional(11.5), col);
-    }
-
-    // Tastatur: Pfeile verschieben, Entf löscht.
-    if let Some(id) = st.selected_item {
-        if resp.hovered() || resp.has_focus() || st.drag.is_some() {
-            let (mut dx, mut dy, del) = (0.0, 0.0, ui.input(|i| i.key_pressed(egui::Key::Delete)));
-            let step = if ui.input(|i| i.modifiers.shift) { 10.0 } else { 1.0 };
-            ui.input(|i| {
-                if i.key_pressed(egui::Key::ArrowLeft) { dx -= step; }
-                if i.key_pressed(egui::Key::ArrowRight) { dx += step; }
-                if i.key_pressed(egui::Key::ArrowUp) { dy -= step; }
-                if i.key_pressed(egui::Key::ArrowDown) { dy += step; }
-            });
-            if dx != 0.0 || dy != 0.0 {
-                if let Some(it) = s.project.write().find_item_mut(id) {
-                    it.x += dx;
-                    it.y += dy;
-                }
-                s.touch();
-            }
-            if del {
-                remove_item(s, st, id);
-            }
+        let locked = scene.item_locked(item);
+        let col = if locked { glass::WARN } else { glass::accent() };
+        frame_box([item.x, item.y, item.w, item.h], col, !locked, format!("{} · {}×{}", item.name, item.w as i32, item.h as i32));
+    } else if let Some(gid) = st.selected_group {
+        if let (Some(r), Some(g)) = (group_rect(gid), scene.groups.iter().find(|g| g.id == gid)) {
+            frame_box(r, if g.locked { glass::WARN } else { glass::OK }, false, format!("Gruppe „{}“ · Strg+Klick wählt einzelne Quellen", g.name));
         }
     }
 
-    // Zoom-Leiste unten rechts.
+    // --- Zoom-Leiste unten rechts
     let bar = Rect::from_min_size(avail.right_bottom() - Vec2::new(212.0, 40.0), Vec2::new(204.0, 32.0));
     ui.scope_builder(egui::UiBuilder::new().max_rect(bar), |ui| {
         ui.painter().rect_filled(bar, CornerRadius::same(16), glass::glass_fill());
@@ -312,7 +395,7 @@ fn preview(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                 st.zoom = (st.zoom * 1.5).min(12.0);
             }
             if glass::text_round_button(ui, "1:1", false, glass::accent(), "Pixelgenau (100 % der Ausgabe)").clicked() {
-                st.zoom = (1.0 / fit).max(1.0);
+                st.zoom = (1.0 / (fit * ppp)).max(1.0);
             }
         });
     });
@@ -323,75 +406,18 @@ fn preview(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
         glass::rim(ui.painter(), r, 12);
         ui.painter().galley(r.min + Vec2::new(10.0, 6.0), g, glass::text());
     }
-    if panning || ui.input(|i| i.key_down(egui::Key::Space)) && resp.hovered() {
+    if panning || space && resp.hovered() {
         ui.ctx().set_cursor_icon(if panning { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
     }
 
-    resp.context_menu(|ui| {
-        let Some(id) = st.selected_item else {
-            ui.label("Keine Quelle ausgewählt");
-            return;
-        };
-        item_menu(ui, s, st, id, cw, ch);
+    // --- Rechtsklick: Menü für die Quelle unter dem Mauszeiger oder für die leere Fläche
+    if resp.secondary_clicked() {
+        st.ctx_item = resp.interact_pointer_pos().map(to_canvas).and_then(hit_at).map(|i| i.id);
+    }
+    resp.context_menu(|ui| match st.ctx_item {
+        Some(id) => super::menus::source_menu(ui, s, st, id),
+        None => super::menus::empty_menu(ui, s, st, true),
     });
-}
-
-fn item_menu(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState, id: u64, cw: f32, ch: f32) {
-    let mut changed = false;
-    {
-        let mut p = s.project.write();
-        if let Some(it) = p.find_item_mut(id) {
-            if ui.button("An Leinwand anpassen").clicked() {
-                let sc = (cw / it.w).min(ch / it.h);
-                it.w *= sc;
-                it.h *= sc;
-                it.x = (cw - it.w) / 2.0;
-                it.y = (ch - it.h) / 2.0;
-                changed = true;
-                ui.close();
-            }
-            if ui.button("Auf Leinwand strecken").clicked() {
-                it.x = 0.0;
-                it.y = 0.0;
-                it.w = cw;
-                it.h = ch;
-                changed = true;
-                ui.close();
-            }
-            if ui.button("Zentrieren").clicked() {
-                it.x = ((cw - it.w) / 2.0).round();
-                it.y = ((ch - it.h) / 2.0).round();
-                changed = true;
-                ui.close();
-            }
-            if ui.button(if it.locked { "Entsperren" } else { "Sperren" }).clicked() {
-                it.locked = !it.locked;
-                changed = true;
-                ui.close();
-            }
-        }
-    }
-    if ui.button("Eigenschaften …").clicked() {
-        st.focus_tab = Some(Tab::Properties);
-        ui.close();
-    }
-    if ui.button("Entfernen").clicked() {
-        remove_item(s, st, id);
-        ui.close();
-    }
-    if changed {
-        s.touch();
-    }
-}
-
-fn remove_item(s: &Arc<Shared>, st: &mut UiState, id: u64) {
-    let mut p = s.project.write();
-    if let Some(sc) = p.active_scene_mut() {
-        sc.items.retain(|i| i.id != id);
-    }
-    drop(p);
-    st.selected_item = None;
-    s.touch();
 }
 
 // ---------------------------------------------------------------- Szenen
@@ -400,174 +426,239 @@ fn row(ui: &mut Ui, selected: bool, height: f32) -> (Rect, egui::Response) {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click_and_drag());
     let p = ui.painter();
     if selected {
-        p.rect_filled(rect, CornerRadius::same(10), glass::fg(26));
-        glass::rim(p, rect, 10);
+        p.rect_filled(rect, CornerRadius::same(8), glass::with_alpha(glass::accent(), if glass::is_light() { 60 } else { 70 }));
     } else if resp.hovered() {
-        p.rect_filled(rect, CornerRadius::same(10), glass::fg(14));
+        p.rect_filled(rect, CornerRadius::same(8), glass::fg(14));
     }
     (rect, resp)
 }
 
+fn tag_bar(p: &egui::Painter, rect: Rect, c: Option<[u8; 3]>) {
+    if let Some(c) = c {
+        let r = Rect::from_min_size(rect.min + Vec2::new(2.0, 6.0), Vec2::new(3.0, rect.height() - 12.0));
+        p.rect_filled(r, CornerRadius::same(2), Color32::from_rgb(c[0], c[1], c[2]));
+    }
+}
+
 fn scenes(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
-    let (names, active): (Vec<(u64, String)>, usize) = {
+    let (list, active, studio): (Vec<crate::model::Scene>, usize, Option<u64>) = {
         let p = s.project.read();
-        (p.scenes.iter().map(|sc| (sc.id, sc.name.clone())).collect(), p.active)
+        (p.scenes.clone(), p.active, *s.studio_scene.lock())
     };
     let mut set_active = None;
     let footer = 40.0;
-    egui::ScrollArea::vertical().max_height(ui.available_height() - footer).auto_shrink([false, false]).show(ui, |ui| {
-        for (i, (id, name)) in names.iter().enumerate() {
+    let area = egui::ScrollArea::vertical().max_height(ui.available_height() - footer).auto_shrink([false, false]).show(ui, |ui| {
+        for (i, sc) in list.iter().enumerate() {
             let (rect, resp) = row(ui, i == active, 34.0);
             let p = ui.painter();
-            let editing = st.renaming.as_ref().is_some_and(|(rid, _)| rid == id);
-            if editing {
-                let mut done = false;
-                ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(8.0, 4.0))), |ui| {
-                    if let Some((_, text)) = st.renaming.as_mut() {
-                        let r = ui.add(egui::TextEdit::singleline(text).desired_width(f32::INFINITY));
-                        r.request_focus();
-                        if r.lost_focus() {
-                            done = true;
-                        }
-                    }
-                });
-                if done {
-                    if let Some((rid, text)) = st.renaming.take() {
-                        if let Some(sc) = s.project.write().scenes.iter_mut().find(|sc| sc.id == rid) {
-                            if !text.trim().is_empty() {
-                                sc.name = text.trim().to_string();
-                            }
-                        }
-                        s.touch();
-                    }
+            tag_bar(p, rect, sc.color_tag);
+            p.text(Pos2::new(rect.left() + 14.0, rect.center().y), Align2::LEFT_CENTER, &sc.name, FontId::proportional(13.5), glass::text());
+            let mut x = rect.right() - 10.0;
+            if i < 9 {
+                let k = st.key_label(crate::hotkeys::Action::LiveScene(i as u8));
+                if !k.is_empty() {
+                    let g = p.text(Pos2::new(x, rect.center().y), Align2::RIGHT_CENTER, k, FontId::proportional(10.5), glass::dim());
+                    x = g.left() - 8.0;
                 }
-            } else {
-                p.text(Pos2::new(rect.left() + 12.0, rect.center().y), Align2::LEFT_CENTER, name, FontId::proportional(13.5), glass::text());
-                if i < 9 {
-                    p.text(Pos2::new(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, format!("Strg+{}", i + 1), FontId::proportional(10.5), glass::dim());
-                }
+            }
+            if Some(sc.id) == studio {
+                p.text(Pos2::new(x, rect.center().y), Align2::RIGHT_CENTER, "Vorschau", FontId::proportional(10.5), glass::OK);
+            } else if sc.transition_override.is_some() {
+                icons::paint(p, Rect::from_center_size(Pos2::new(x - 7.0, rect.center().y), Vec2::splat(13.0)), Icon::Transition, glass::dim());
             }
             if resp.clicked() {
                 set_active = Some(i);
             }
             if resp.double_clicked() {
-                st.renaming = Some((*id, name.clone()));
+                st.rename = Some(super::menus::Rename { target: super::menus::RenameTarget::Scene(sc.id), text: sc.name.clone() });
             }
+            let id = sc.id;
+            resp.context_menu(|ui| super::menus::scene_menu(ui, s, st, id));
+        }
+        ui.allocate_space(Vec2::new(ui.available_width(), (ui.available_height()).max(20.0)))
+    });
+    // Rechtsklick in die freie Fläche der Liste.
+    let free = ui.interact(area.inner_rect, ui.id().with("scene-free"), Sense::click());
+    free.context_menu(|ui| {
+        if ui.button("Neue Szene").clicked() {
+            add_scene(s);
+            ui.close();
         }
     });
     if let Some(i) = set_active {
-        s.project.write().active = i;
-        s.touch();
+        super::on_air::cut_to(s, i);
         st.selected_item = None;
+        st.selected_group = None;
     }
+    let active_id = list.get(active).map(|sc| sc.id);
     ui.horizontal(|ui| {
         if glass::icon_button(ui, Icon::Plus, false, glass::accent(), "Szene hinzufügen").clicked() {
-            let mut p = s.project.write();
-            let id = p.new_id();
-            let n = p.scenes.len() + 1;
-            p.scenes.push(crate::model::Scene { id, name: format!("Szene {n}"), items: vec![] });
-            p.active = p.scenes.len() - 1;
-            drop(p);
-            s.touch();
+            add_scene(s);
+        }
+        if glass::icon_button(ui, Icon::Minus, false, glass::REC, "Szene entfernen …").clicked() {
+            if let Some(id) = active_id {
+                super::actions::delete_scene(s, st, id);
+            }
         }
         if glass::icon_button(ui, Icon::Copy, false, glass::accent(), "Szene duplizieren").clicked() {
-            let mut p = s.project.write();
-            if let Some(sc) = p.active_scene().cloned() {
-                let mut copy = sc;
-                copy.id = p.new_id();
-                copy.name = format!("{} (Kopie)", copy.name);
-                for it in copy.items.iter_mut() {
-                    it.id = p.new_id();
-                }
-                let at = p.active + 1;
-                p.scenes.insert(at, copy);
-                p.active = at;
+            if let Some(id) = active_id {
+                super::menus::duplicate_scene(s, id);
             }
-            drop(p);
-            s.touch();
-        }
-        if glass::icon_button(ui, Icon::Minus, false, glass::REC, "Szene entfernen").clicked() {
-            let mut p = s.project.write();
-            if p.scenes.len() > 1 {
-                let a = p.active;
-                p.scenes.remove(a);
-                p.active = a.min(p.scenes.len() - 1);
-            }
-            drop(p);
-            s.touch();
         }
         if glass::icon_button(ui, Icon::Up, false, glass::accent(), "Nach oben").clicked() {
-            let mut p = s.project.write();
-            let a = p.active;
-            if a > 0 {
-                p.scenes.swap(a, a - 1);
-                p.active = a - 1;
+            if let Some(id) = active_id {
+                super::menus::move_scene(s, id, 1);
             }
-            drop(p);
-            s.touch();
         }
         if glass::icon_button(ui, Icon::Down, false, glass::accent(), "Nach unten").clicked() {
-            let mut p = s.project.write();
-            let a = p.active;
-            if a + 1 < p.scenes.len() {
-                p.scenes.swap(a, a + 1);
-                p.active = a + 1;
+            if let Some(id) = active_id {
+                super::menus::move_scene(s, id, -1);
             }
-            drop(p);
-            s.touch();
         }
+        let more = glass::icon_button(ui, Icon::Dots, false, glass::accent(), "Weitere Aktionen");
+        egui::Popup::menu(&more).show(|ui| {
+            if let Some(id) = active_id {
+                super::menus::scene_menu(ui, s, st, id);
+            }
+        });
     });
 }
 
-// ---------------------------------------------------------------- Quellen
+fn add_scene(s: &Arc<Shared>) {
+    let mut p = s.project.write();
+    let id = p.new_id();
+    let mut n = p.scenes.len() + 1;
+    while p.scenes.iter().any(|sc| sc.name == format!("Szene {n}")) {
+        n += 1;
+    }
+    p.scenes.push(crate::model::Scene::new(id, format!("Szene {n}")));
+    p.active = p.scenes.len() - 1;
+    drop(p);
+    s.touch();
+}
+
+enum Row {
+    Group(crate::model::Group),
+    Item(crate::model::Item, bool),
+}
 
 fn sources(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
-    let items = s.project.read().active_scene().map(|sc| sc.items.clone()).unwrap_or_default();
+    let scene = s.project.read().active_scene().cloned().unwrap_or_else(|| crate::model::Scene::new(0, String::new()));
+    // Liste von vorne (oben) nach hinten (unten), Gruppen an der Stelle ihres vordersten Mitglieds.
+    let mut rows: Vec<Row> = vec![];
+    let mut shown_groups: Vec<u64> = vec![];
+    for it in scene.items.iter().rev() {
+        match it.group.and_then(|g| scene.groups.iter().find(|x| x.id == g)) {
+            Some(g) => {
+                if !shown_groups.contains(&g.id) {
+                    shown_groups.push(g.id);
+                    rows.push(Row::Group(g.clone()));
+                    if !g.collapsed {
+                        for m in scene.items.iter().rev().filter(|m| m.group == Some(g.id)) {
+                            rows.push(Row::Item(m.clone(), true));
+                        }
+                    }
+                }
+            }
+            None => rows.push(Row::Item(it.clone(), false)),
+        }
+    }
+    for g in scene.groups.iter().filter(|g| !shown_groups.contains(&g.id)) {
+        rows.push(Row::Group(g.clone()));
+    }
+
     let footer = 40.0;
     let mut toggle_vis = None;
     let mut toggle_lock = None;
-    egui::ScrollArea::vertical().max_height(ui.available_height() - footer).auto_shrink([false, false]).show(ui, |ui| {
-        if items.is_empty() {
+    let mut group_action: Option<(u64, u8)> = None; // 0 = sichtbar, 1 = Sperre, 2 = auf/zu
+    let area = egui::ScrollArea::vertical().max_height(ui.available_height() - footer).auto_shrink([false, false]).show(ui, |ui| {
+        if rows.is_empty() {
             ui.add_space(8.0);
-            ui.label(RichText::new("Noch keine Quellen. Mit + fügst du Bildschirm, Fenster, Kamera, Bild oder Text hinzu.").color(glass::dim()));
+            ui.label(RichText::new("Noch keine Quellen. Mit + oder Rechtsklick fügst du Bildschirm, Fenster, Kamera, Bild oder Text hinzu.").color(glass::dim()));
         }
-        for it in items.iter().rev() {
-            let sel = st.selected_item == Some(it.id);
-            let (rect, resp) = row(ui, sel, 38.0);
-            let p = ui.painter();
-            let col = if it.visible { glass::text() } else { glass::dim() };
-            icons::paint(p, Rect::from_center_size(Pos2::new(rect.left() + 15.0, rect.center().y), Vec2::splat(16.0)), icons::for_kind(&it.kind), glass::accent());
-            p.text(Pos2::new(rect.left() + 30.0, rect.center().y - 6.0), Align2::LEFT_CENTER, &it.name, FontId::proportional(13.0), col);
-            let status = s.slot_status(it.id);
-            let sub = if status.is_empty() { it.kind.type_name().to_string() } else { status };
-            p.text(Pos2::new(rect.left() + 30.0, rect.center().y + 8.0), Align2::LEFT_CENTER, sub, FontId::proportional(10.5), glass::dim());
-            // Sichtbar / gesperrt
-            let eye = Rect::from_center_size(Pos2::new(rect.right() - 18.0, rect.center().y), Vec2::splat(22.0));
-            let lock = Rect::from_center_size(Pos2::new(rect.right() - 44.0, rect.center().y), Vec2::splat(22.0));
-            icons::paint(p, eye.shrink(3.0), if it.visible { Icon::Eye } else { Icon::EyeOff }, col);
-            icons::paint(p, lock.shrink(4.0), if it.locked { Icon::Lock } else { Icon::Unlock }, if it.locked { glass::WARN } else { glass::fg(70) });
-            if resp.clicked() {
-                let pos = resp.interact_pointer_pos().unwrap_or_default();
-                if eye.contains(pos) {
-                    toggle_vis = Some(it.id);
-                } else if lock.contains(pos) {
-                    toggle_lock = Some(it.id);
-                } else {
-                    st.selected_item = Some(it.id);
+        for r in &rows {
+            match r {
+                Row::Group(g) => {
+                    let sel = st.selected_group == Some(g.id) && st.selected_item.is_none();
+                    let (rect, resp) = row(ui, sel, 32.0);
+                    let p = ui.painter();
+                    let col = if g.visible { glass::text() } else { glass::dim() };
+                    let arrow = Rect::from_center_size(Pos2::new(rect.left() + 11.0, rect.center().y), Vec2::splat(12.0));
+                    icons::paint(p, arrow, if g.collapsed { Icon::ChevronRight } else { Icon::Chevron }, glass::dim());
+                    icons::paint(p, Rect::from_center_size(Pos2::new(rect.left() + 30.0, rect.center().y), Vec2::splat(16.0)), Icon::Group, glass::OK);
+                    p.text(Pos2::new(rect.left() + 46.0, rect.center().y), Align2::LEFT_CENTER, &g.name, FontId::proportional(13.0), col);
+                    let eye = Rect::from_center_size(Pos2::new(rect.right() - 18.0, rect.center().y), Vec2::splat(22.0));
+                    let lock = Rect::from_center_size(Pos2::new(rect.right() - 44.0, rect.center().y), Vec2::splat(22.0));
+                    icons::paint(p, eye.shrink(3.0), if g.visible { Icon::Eye } else { Icon::EyeOff }, col);
+                    icons::paint(p, lock.shrink(4.0), if g.locked { Icon::Lock } else { Icon::Unlock }, if g.locked { glass::WARN } else { glass::fg(70) });
+                    if resp.clicked() {
+                        let pos = resp.interact_pointer_pos().unwrap_or_default();
+                        if eye.contains(pos) {
+                            group_action = Some((g.id, 0));
+                        } else if lock.contains(pos) {
+                            group_action = Some((g.id, 1));
+                        } else if arrow.expand(6.0).contains(pos) {
+                            group_action = Some((g.id, 2));
+                        } else {
+                            st.selected_group = Some(g.id);
+                            st.selected_item = None;
+                        }
+                    }
+                    if resp.double_clicked() {
+                        st.rename = Some(super::menus::Rename { target: super::menus::RenameTarget::Group(g.id), text: g.name.clone() });
+                    }
+                    let gid = g.id;
+                    resp.context_menu(|ui| super::menus::group_menu(ui, s, st, gid));
+                }
+                Row::Item(it, nested) => {
+                    let sel = st.selected_item == Some(it.id);
+                    let (rect, resp) = row(ui, sel, 38.0);
+                    let p = ui.painter();
+                    tag_bar(p, rect, it.color_tag);
+                    let indent = if *nested { 20.0 } else { 0.0 };
+                    let visible = scene.item_visible(it);
+                    let col = if visible { glass::text() } else { glass::dim() };
+                    icons::paint(p, Rect::from_center_size(Pos2::new(rect.left() + 17.0 + indent, rect.center().y), Vec2::splat(16.0)), icons::for_kind(&it.kind), glass::accent());
+                    p.text(Pos2::new(rect.left() + 32.0 + indent, rect.center().y - 6.0), Align2::LEFT_CENTER, &it.name, FontId::proportional(13.0), col);
+                    let status = s.slot_status(it.id);
+                    let mut sub = if status.is_empty() { it.kind.type_name().to_string() } else { status };
+                    if !it.filters.is_empty() {
+                        sub.push_str(&format!(" · {} Filter", it.filters.len()));
+                    }
+                    p.text(Pos2::new(rect.left() + 32.0 + indent, rect.center().y + 8.0), Align2::LEFT_CENTER, sub, FontId::proportional(10.5), glass::dim());
+                    let eye = Rect::from_center_size(Pos2::new(rect.right() - 18.0, rect.center().y), Vec2::splat(22.0));
+                    let lock = Rect::from_center_size(Pos2::new(rect.right() - 44.0, rect.center().y), Vec2::splat(22.0));
+                    icons::paint(p, eye.shrink(3.0), if it.visible { Icon::Eye } else { Icon::EyeOff }, col);
+                    icons::paint(p, lock.shrink(4.0), if it.locked { Icon::Lock } else { Icon::Unlock }, if it.locked { glass::WARN } else { glass::fg(70) });
+                    if resp.clicked() {
+                        let pos = resp.interact_pointer_pos().unwrap_or_default();
+                        if eye.contains(pos) {
+                            toggle_vis = Some(it.id);
+                        } else if lock.contains(pos) {
+                            toggle_lock = Some(it.id);
+                        } else {
+                            st.selected_item = Some(it.id);
+                            st.selected_group = it.group;
+                        }
+                    }
+                    if resp.double_clicked() {
+                        st.selected_item = Some(it.id);
+                        st.focus_tab = Some(Tab::Properties);
+                    }
+                    let id = it.id;
+                    resp.context_menu(|ui| super::menus::source_menu(ui, s, st, id));
                 }
             }
-            if resp.double_clicked() {
-                st.selected_item = Some(it.id);
-                st.focus_tab = Some(Tab::Properties);
-            }
-            let (cw, ch) = {
-                let p = s.project.read();
-                (p.settings.width as f32, p.settings.height as f32)
-            };
-            let id = it.id;
-            resp.context_menu(|ui| item_menu(ui, s, st, id, cw, ch));
         }
+        ui.allocate_space(Vec2::new(ui.available_width(), ui.available_height().max(20.0)))
     });
+    let free = ui.interact(area.inner_rect, ui.id().with("src-free"), Sense::click());
+    if free.clicked() {
+        st.selected_item = None;
+        st.selected_group = None;
+    }
+    free.context_menu(|ui| super::menus::empty_menu(ui, s, st, false));
+
     if let Some(id) = toggle_vis {
         if let Some(it) = s.project.write().find_item_mut(id) {
             it.visible = !it.visible;
@@ -580,6 +671,13 @@ fn sources(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
         }
         s.touch();
     }
+    if let Some((gid, what)) = group_action {
+        super::menus::edit_group(s, gid, |g| match what {
+            0 => g.visible = !g.visible,
+            1 => g.locked = !g.locked,
+            _ => g.collapsed = !g.collapsed,
+        });
+    }
     ui.horizontal(|ui| {
         let add = glass::icon_button(ui, Icon::Plus, false, glass::accent(), "Quelle hinzufügen");
         egui::Popup::menu(&add).show(|ui| {
@@ -590,36 +688,29 @@ fn sources(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                     ui.close();
                 }
             }
+            ui.separator();
+            if ui.button("Neue Gruppe").clicked() {
+                super::menus::new_group(s, st, st.selected_item);
+                ui.close();
+            }
         });
-        if glass::icon_button(ui, Icon::Minus, false, glass::REC, "Ausgewählte Quelle entfernen").clicked() {
+        if glass::icon_button(ui, Icon::Minus, false, glass::REC, "Ausgewählte Quelle entfernen …").clicked() {
             if let Some(id) = st.selected_item {
-                remove_item(s, st, id);
+                super::actions::delete_items(s, st, vec![id]);
             }
         }
-        let mv = |s: &Arc<Shared>, id: u64, up: bool| {
-            let mut p = s.project.write();
-            if let Some(sc) = p.active_scene_mut() {
-                if let Some(i) = sc.items.iter().position(|it| it.id == id) {
-                    // Liste ist von oben (vorne) nach unten (hinten) dargestellt.
-                    if up && i + 1 < sc.items.len() {
-                        sc.items.swap(i, i + 1);
-                    } else if !up && i > 0 {
-                        sc.items.swap(i, i - 1);
-                    }
-                }
-            }
-            drop(p);
-            s.touch();
-        };
         if glass::icon_button(ui, Icon::Up, false, glass::accent(), "Nach vorne").clicked() {
             if let Some(id) = st.selected_item {
-                mv(s, id, true);
+                super::menus::reorder(s, id, 1);
             }
         }
         if glass::icon_button(ui, Icon::Down, false, glass::accent(), "Nach hinten").clicked() {
             if let Some(id) = st.selected_item {
-                mv(s, id, false);
+                super::menus::reorder(s, id, -1);
             }
+        }
+        if glass::icon_button(ui, Icon::Filter, false, glass::accent(), "Filter").clicked() {
+            st.filters_for = st.selected_item;
         }
         if glass::icon_button(ui, Icon::Gear, false, glass::accent(), "Eigenschaften").clicked() {
             st.focus_tab = Some(Tab::Properties);
@@ -753,6 +844,7 @@ fn properties(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                 ui.end_row();
             });
         }
+        properties_extra(ui, &mut it, st);
     });
     if serde_json::to_string(&it).unwrap_or_default() != before {
         if let Some(target) = s.project.write().find_item_mut(id) {
@@ -772,94 +864,170 @@ fn mixer(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
     };
     let mut changed: Option<Track> = None;
     let mut remove = None;
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        for t in &tracks {
-            let mut t2 = t.clone();
-            let m = meters.get(&t.id).copied().unwrap_or_default();
-            let sel = st.selected_track == Some(t.id);
-            let w = ui.available_width();
-            glass::card(ui, &st.tex, w, |ui| {
-                ui.horizontal(|ui| {
-                    let icon = match t.kind {
-                        crate::model::TrackKind::Input { .. } => Icon::Mic,
-                        crate::model::TrackKind::Desktop { .. } => Icon::Speaker,
-                    };
-                    icons::show(ui, icon, 16.0, glass::accent());
-                    ui.label(RichText::new(&t.name).strong());
-                    if t.fx.preset != "Natürlich" && !t.fx.preset.is_empty() {
-                        ui.label(RichText::new(&t.fx.preset).size(11.0).color(glass::accent()));
-                    }
-                    if m.gain_reduction_db > 0.5 {
-                        ui.label(RichText::new(format!("Komp −{:.0} dB", m.gain_reduction_db)).size(10.5).color(glass::WARN));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.menu_button("⋯", |ui| {
-                            ui.label(RichText::new("Gerät").color(glass::dim()).size(11.0));
-                            let (devices, current) = match &t2.kind {
-                                crate::model::TrackKind::Input { device } => (crate::audio::list_input_devices(), device.clone()),
-                                crate::model::TrackKind::Desktop { device } => (crate::audio::list_output_devices(), device.clone()),
-                            };
-                            let mut pick = |d: Option<String>| match &mut t2.kind {
-                                crate::model::TrackKind::Input { device } | crate::model::TrackKind::Desktop { device } => *device = d,
-                            };
-                            if ui.radio(current.is_none(), "Standardgerät").clicked() {
-                                pick(None);
-                                ui.close();
-                            }
-                            for d in devices {
-                                if ui.radio(current.as_deref() == Some(d.as_str()), &d).clicked() {
-                                    pick(Some(d));
-                                    ui.close();
-                                }
-                            }
-                            ui.separator();
-                            ui.label(RichText::new("Name").color(glass::dim()).size(11.0));
-                            ui.text_edit_singleline(&mut t2.name);
-                            if ui.button("Spur entfernen").clicked() {
-                                remove = Some(t.id);
-                                ui.close();
-                            }
-                        });
-                        if glass::text_round_button(ui, "FX", sel, glass::accent(), "Effekte und Voice-Changer dieser Spur").clicked() {
-                            st.selected_track = Some(t.id);
-                            s.audio.lock().spectrum_track = t.id;
-                            st.focus_tab = Some(Tab::Effects);
-                        }
-                        if glass::icon_button(ui, Icon::Headphones, t2.monitor, glass::accent(), "Mithören (über den Standardausgang)").clicked() {
-                            t2.monitor = !t2.monitor;
-                        }
-                        if glass::icon_button(ui, if t2.muted { Icon::Muted } else { Icon::Speaker }, t2.muted, glass::REC, "Stummschalten").clicked() {
-                            t2.muted = !t2.muted;
-                        }
-                        ui.label(RichText::new(format!("{:+.1} dB", t2.volume_db)).size(11.5).color(glass::dim()).monospace());
-                    });
-                });
-                glass::fader_meter(ui, &st.tex, &mut t2.volume_db, m.peak, m.rms, t2.muted);
-                if let Some(e) = errors.get(&t.id) {
-                    ui.horizontal(|ui| {
-                        icons::show(ui, Icon::Warn, 14.0, glass::WARN);
-                        ui.label(RichText::new(e).size(11.0).color(glass::WARN));
-                    });
-                }
-            });
-            ui.add_space(6.0);
-            if serde_json::to_string(&t2).ok() != serde_json::to_string(t).ok() {
-                changed = Some(t2);
+    let vertical = st.mixer_layout == crate::model::MixerLayout::Vertical;
+
+    let track_menu = |ui: &mut Ui, t: &Track, t2: &mut Track, remove: &mut Option<u64>| {
+        ui.set_min_width(220.0);
+        ui.label(RichText::new("Gerät").color(glass::dim()).size(11.0));
+        let (devices, current) = match &t2.kind {
+            crate::model::TrackKind::Input { device } => (crate::audio::list_input_devices(), device.clone()),
+            crate::model::TrackKind::Desktop { device } => (crate::audio::list_output_devices(), device.clone()),
+        };
+        let mut pick = |d: Option<String>| match &mut t2.kind {
+            crate::model::TrackKind::Input { device } | crate::model::TrackKind::Desktop { device } => *device = d,
+        };
+        if ui.radio(current.is_none(), "Standardgerät").clicked() {
+            pick(None);
+            ui.close();
+        }
+        for d in devices {
+            if ui.radio(current.as_deref() == Some(d.as_str()), &d).clicked() {
+                pick(Some(d));
+                ui.close();
             }
         }
-        ui.horizontal(|ui| {
-            if glass::button(ui, &st.tex, "+ Mikrofon", None, false, 0.0).clicked() {
-                add_track(s, crate::model::TrackKind::Input { device: None }, "Mikrofon");
-            }
-            if glass::button(ui, &st.tex, "+ Desktop-Audio", None, false, 0.0).clicked() {
-                add_track(s, crate::model::TrackKind::Desktop { device: None }, "Desktop-Audio");
-            }
+        ui.separator();
+        ui.label(RichText::new("Name").color(glass::dim()).size(11.0));
+        ui.text_edit_singleline(&mut t2.name);
+        ui.separator();
+        if ui.button("Lautstärke auf 0 dB").clicked() {
+            t2.volume_db = 0.0;
+            ui.close();
+        }
+        if ui.button("Spur entfernen").clicked() {
+            *remove = Some(t.id);
+            ui.close();
+        }
+    };
+
+    let add_buttons = |ui: &mut Ui, st: &UiState| {
+        if glass::button(ui, &st.tex, "+ Mikrofon", None, false, 0.0).clicked() {
+            add_track(s, crate::model::TrackKind::Input { device: None }, "Mikrofon");
+        }
+        if glass::button(ui, &st.tex, "+ Desktop-Audio", None, false, 0.0).clicked() {
+            add_track(s, crate::model::TrackKind::Desktop { device: None }, "Desktop-Audio");
+        }
+    };
+
+    if vertical {
+        egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                let h = ui.available_height().max(180.0);
+                for t in &tracks {
+                    let mut t2 = t.clone();
+                    let m = meters.get(&t.id).copied().unwrap_or_default();
+                    let sel = st.selected_track == Some(t.id);
+                    ui.vertical(|ui| {
+                        ui.set_width(92.0);
+                        ui.set_height(h);
+                        let icon = match t.kind {
+                            crate::model::TrackKind::Input { .. } => Icon::Mic,
+                            crate::model::TrackKind::Desktop { .. } => Icon::Speaker,
+                        };
+                        ui.horizontal(|ui| {
+                            icons::show(ui, icon, 14.0, glass::accent());
+                            ui.add(egui::Label::new(RichText::new(&t.name).strong().size(12.0)).truncate());
+                        });
+                        let db_txt = if t2.muted { "stumm".to_string() } else { format!("{:+.1} dB", t2.volume_db) };
+                        ui.label(RichText::new(db_txt).size(11.0).monospace().color(if t2.muted { glass::REC } else { glass::dim() }));
+                        let meter_h = (h - 118.0).max(80.0);
+                        glass::fader_meter_v(ui, &mut t2.volume_db, m.peak, m.rms, t2.muted, meter_h);
+                        if m.gain_reduction_db > 0.5 {
+                            ui.label(RichText::new(format!("Komp −{:.0}", m.gain_reduction_db)).size(10.0).color(glass::WARN));
+                        }
+                        if let Some(e) = errors.get(&t.id) {
+                            icons::show(ui, Icon::Warn, 14.0, glass::WARN).on_hover_text(e.as_str());
+                        }
+                        ui.horizontal(|ui| {
+                            if glass::icon_button(ui, if t2.muted { Icon::Muted } else { Icon::Speaker }, t2.muted, glass::REC, "Stummschalten").clicked() {
+                                t2.muted = !t2.muted;
+                            }
+                            if glass::icon_button(ui, Icon::Headphones, t2.monitor, glass::accent(), "Mithören").clicked() {
+                                t2.monitor = !t2.monitor;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if glass::text_round_button(ui, "FX", sel, glass::accent(), "Effekte und Voice-Changer").clicked() {
+                                st.selected_track = Some(t.id);
+                                s.audio.lock().spectrum_track = t.id;
+                                st.focus_tab = Some(Tab::Effects);
+                            }
+                            let more = glass::icon_button(ui, Icon::Dots, false, glass::accent(), "Gerät, Name, Entfernen");
+                            egui::Popup::menu(&more).show(|ui| track_menu(ui, t, &mut t2, &mut remove));
+                        });
+                    });
+                    ui.separator();
+                    if serde_json::to_string(&t2).ok() != serde_json::to_string(t).ok() {
+                        changed = Some(t2);
+                    }
+                }
+                // Master
+                ui.vertical(|ui| {
+                    ui.set_width(70.0);
+                    ui.label(RichText::new("Master").strong().size(12.0));
+                    ui.label(RichText::new("Summe").size(11.0).color(glass::dim()));
+                    let mut zero = 0.0;
+                    let meter_h = (h - 118.0).max(80.0);
+                    ui.add_enabled_ui(false, |ui| glass::fader_meter_v(ui, &mut zero, master.peak, master.peak, false, meter_h));
+                });
+                ui.separator();
+                ui.vertical(|ui| {
+                    add_buttons(ui, st);
+                });
+            });
         });
-        ui.add_space(6.0);
-        glass::section_label(ui, "Master");
-        let mut zero = 0.0;
-        ui.add_enabled_ui(false, |ui| glass::fader_meter(ui, &st.tex, &mut zero, master.peak, master.peak, false));
-    });
+    } else {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for t in &tracks {
+                let mut t2 = t.clone();
+                let m = meters.get(&t.id).copied().unwrap_or_default();
+                let sel = st.selected_track == Some(t.id);
+                let w = ui.available_width();
+                glass::card(ui, &st.tex, w, |ui| {
+                    ui.horizontal(|ui| {
+                        let icon = match t.kind {
+                            crate::model::TrackKind::Input { .. } => Icon::Mic,
+                            crate::model::TrackKind::Desktop { .. } => Icon::Speaker,
+                        };
+                        icons::show(ui, icon, 16.0, glass::accent());
+                        ui.label(RichText::new(&t.name).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let more = glass::icon_button(ui, Icon::Dots, false, glass::accent(), "Gerät, Name, Entfernen");
+                            egui::Popup::menu(&more).show(|ui| track_menu(ui, t, &mut t2, &mut remove));
+                            if glass::text_round_button(ui, "FX", sel, glass::accent(), "Effekte und Voice-Changer").clicked() {
+                                st.selected_track = Some(t.id);
+                                s.audio.lock().spectrum_track = t.id;
+                                st.focus_tab = Some(Tab::Effects);
+                            }
+                            if glass::icon_button(ui, Icon::Headphones, t2.monitor, glass::accent(), "Mithören").clicked() {
+                                t2.monitor = !t2.monitor;
+                            }
+                            if glass::icon_button(ui, if t2.muted { Icon::Muted } else { Icon::Speaker }, t2.muted, glass::REC, "Stummschalten").clicked() {
+                                t2.muted = !t2.muted;
+                            }
+                            ui.label(RichText::new(format!("{:+.1} dB", t2.volume_db)).size(11.5).color(glass::dim()).monospace());
+                        });
+                    });
+                    glass::fader_meter(ui, &st.tex, &mut t2.volume_db, m.peak, m.rms, t2.muted);
+                    if let Some(e) = errors.get(&t.id) {
+                        ui.horizontal(|ui| {
+                            icons::show(ui, Icon::Warn, 14.0, glass::WARN);
+                            ui.label(RichText::new(e).size(11.0).color(glass::WARN));
+                        });
+                    }
+                });
+                ui.add_space(6.0);
+                if serde_json::to_string(&t2).ok() != serde_json::to_string(t).ok() {
+                    changed = Some(t2);
+                }
+            }
+            ui.horizontal(|ui| add_buttons(ui, st));
+            ui.add_space(6.0);
+            glass::section_label(ui, "Master");
+            let mut zero = 0.0;
+            ui.add_enabled_ui(false, |ui| glass::fader_meter(ui, &st.tex, &mut zero, master.peak, master.peak, false));
+        });
+    }
     if let Some(t) = changed {
         if let Some(x) = s.project.write().tracks.iter_mut().find(|x| x.id == t.id) {
             *x = t;
@@ -1123,44 +1291,6 @@ fn eq_curve(ui: &mut Ui, eq: &crate::model::Eq3, enabled: bool) {
 
 // ---------------------------------------------------------------- Steuerung
 
-pub fn toggle_recording(s: &Arc<Shared>, st: &mut UiState) {
-    let settings = s.project.read().settings.clone();
-    let mut o = s.outputs.lock();
-    if o.rec.is_some() {
-        output::stop_recording(&mut o);
-        drop(o);
-        st.toast("Aufnahme gespeichert", false);
-    } else {
-        match output::start_recording(&mut o, &settings) {
-            Ok(path) => {
-                drop(o);
-                st.toast(format!("Aufnahme läuft: {path}"), false);
-            }
-            Err(e) => {
-                drop(o);
-                st.toast(e, true);
-            }
-        }
-    }
-}
-
-pub fn toggle_stream(s: &Arc<Shared>, st: &mut UiState) {
-    let settings = s.project.read().settings.clone();
-    let mut o = s.outputs.lock();
-    if o.stream.is_some() {
-        output::stop_stream(&mut o);
-        drop(o);
-        st.toast("Stream beendet", false);
-    } else {
-        let r = output::start_stream(&mut o, &settings);
-        drop(o);
-        match r {
-            Ok(()) => st.toast("Stream startet …", false),
-            Err(e) => st.toast(e, true),
-        }
-    }
-}
-
 fn controls(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
     let (rec, live, rs, ss) = {
         let o = s.outputs.lock();
@@ -1171,7 +1301,7 @@ fn controls(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
     let w = ui.available_width();
     ui.vertical_centered_justified(|ui| {
         if glass::button(ui, &st.tex, if rec { "■  Aufnahme beenden" } else { "●  Aufnahme starten" }, Some(glass::REC), rec, w).clicked() {
-            toggle_recording(s, st);
+            super::actions::toggle_recording(s, st);
         }
         if let Some(e) = &rs.error {
             ui.label(RichText::new(e).size(11.0).color(glass::WARN));
@@ -1180,7 +1310,7 @@ fn controls(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
         }
         ui.add_space(4.0);
         if glass::button(ui, &st.tex, if live { "■  Stream beenden" } else { "◉  Stream starten" }, Some(glass::LIVE), live, w).clicked() {
-            toggle_stream(s, st);
+            super::actions::toggle_stream(s, st);
         }
         if let Some(e) = &ss.error {
             ui.label(RichText::new(e).size(11.0).color(glass::WARN));
@@ -1193,29 +1323,40 @@ fn controls(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
         }
     });
     ui.add_space(8.0);
-    let mut p = s.project.write();
-    let mut t = p.settings.transition_ms as f32;
-    let mut kind = p.settings.transition_kind;
+    let (list, cur) = {
+        let p = s.project.read();
+        (p.settings.transitions.clone(), p.settings.current_transition)
+    };
+    let mut pick = cur;
     ui.horizontal(|ui| {
         ui.label(RichText::new("Übergang").color(glass::dim()));
-        egui::ComboBox::from_id_salt("trans-kind").selected_text(kind.label()).width(110.0).show_ui(ui, |ui| {
-            for k in crate::model::TransitionKind::ALL {
-                ui.selectable_value(&mut kind, k, k.label());
+        let name = list.iter().find(|t| t.id == cur).map(|t| t.name.clone()).unwrap_or_default();
+        egui::ComboBox::from_id_salt("trans-pick").selected_text(name).width(140.0).show_ui(ui, |ui| {
+            for t in &list {
+                ui.selectable_value(&mut pick, t.id, &t.name);
             }
         });
+        if glass::icon_button(ui, Icon::Gear, false, glass::accent(), "Übergänge verwalten").clicked() {
+            st.focus_tab = Some(Tab::Transitions);
+        }
     });
-    if kind != crate::model::TransitionKind::Cut {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(60.0);
-            ui.add(egui::Slider::new(&mut t, 0.0..=1500.0).suffix(" ms").step_by(50.0));
-        });
-    }
-    if kind != p.settings.transition_kind || t as u32 != p.settings.transition_ms {
-        p.settings.transition_kind = kind;
-        p.settings.transition_ms = t as u32;
+    if pick != cur {
+        s.project.write().settings.current_transition = pick;
         s.touch();
     }
-    drop(p);
+    if let Some(mut t) = list.iter().find(|t| t.id == pick).cloned() {
+        if t.kind != crate::model::TransitionKind::Cut {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Dauer").color(glass::dim()));
+                if ui.add(egui::DragValue::new(&mut t.duration_ms).range(50..=5000).speed(10).suffix(" ms")).changed() {
+                    if let Some(x) = s.project.write().settings.transitions.iter_mut().find(|x| x.id == t.id) {
+                        x.duration_ms = t.duration_ms;
+                    }
+                    s.touch();
+                }
+            });
+        }
+    }
     if glass::button(ui, &st.tex, "ON AIR öffnen", None, false, ui.available_width()).on_hover_text("Strg+O").clicked() {
         st.on_air_window = true;
     }
@@ -1378,4 +1519,190 @@ fn collab(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                 .color(glass::dim()),
         );
     });
+}
+
+// ---------------------------------------------------------------- Übergänge
+
+fn transitions(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
+    use crate::model::{Direction, Transition, TransitionKind};
+    let (mut list, mut current) = {
+        let p = s.project.read();
+        (p.settings.transitions.clone(), p.settings.current_transition)
+    };
+    let before = (list.clone(), current);
+    if st.selected_transition_edit.is_none_or(|id| !list.iter().any(|t| t.id == id)) {
+        st.selected_transition_edit = Some(current);
+    }
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        glass::section_label(ui, "Übergänge");
+        for t in &list {
+            let sel = st.selected_transition_edit == Some(t.id);
+            let (rect, resp) = row(ui, sel, 32.0);
+            let p = ui.painter();
+            let is_cur = t.id == current;
+            icons::paint(p, Rect::from_center_size(Pos2::new(rect.left() + 14.0, rect.center().y), Vec2::splat(14.0)), if is_cur { Icon::Check } else { Icon::Transition }, if is_cur { glass::OK } else { glass::dim() });
+            p.text(Pos2::new(rect.left() + 30.0, rect.center().y), Align2::LEFT_CENTER, &t.name, FontId::proportional(13.0), glass::text());
+            let info = if t.kind == TransitionKind::Cut { "sofort".to_string() } else { format!("{} ms", t.duration_ms) };
+            p.text(Pos2::new(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, info, FontId::proportional(11.0), glass::dim());
+            if resp.clicked() {
+                st.selected_transition_edit = Some(t.id);
+            }
+            if resp.double_clicked() {
+                current = t.id;
+            }
+            let tid = t.id;
+            resp.context_menu(|ui| {
+                if ui.button("Als aktuellen Übergang verwenden").clicked() {
+                    current = tid;
+                    ui.close();
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            let add = glass::icon_button(ui, Icon::Plus, false, glass::accent(), "Eigenen Übergang anlegen");
+            egui::Popup::menu(&add).show(|ui| {
+                for k in TransitionKind::ALL {
+                    if ui.button(k.label()).clicked() {
+                        let id = s.project.write().new_id();
+                        let n = list.iter().filter(|t| t.kind == k).count() + 1;
+                        list.push(Transition {
+                            id,
+                            name: if n == 1 { k.label().into() } else { format!("{} {n}", k.label()) },
+                            kind: k,
+                            duration_ms: if k == TransitionKind::Cut { 0 } else { 500 },
+                            direction: Direction::Left,
+                            color: [0, 0, 0],
+                            softness: 0.15,
+                        });
+                        st.selected_transition_edit = Some(id);
+                        ui.close();
+                    }
+                }
+            });
+            if glass::icon_button(ui, Icon::Minus, false, glass::REC, "Übergang entfernen").clicked() && list.len() > 1 {
+                if let Some(id) = st.selected_transition_edit {
+                    list.retain(|t| t.id != id);
+                    if current == id {
+                        current = list[0].id;
+                    }
+                }
+            }
+            if glass::icon_button(ui, Icon::Copy, false, glass::accent(), "Duplizieren").clicked() {
+                if let Some(t) = st.selected_transition_edit.and_then(|id| list.iter().find(|t| t.id == id)).cloned() {
+                    let mut c = t;
+                    c.id = s.project.write().new_id();
+                    c.name = format!("{} (Kopie)", c.name);
+                    st.selected_transition_edit = Some(c.id);
+                    list.push(c);
+                }
+            }
+        });
+        ui.add_space(8.0);
+        let Some(t) = st.selected_transition_edit.and_then(|id| list.iter_mut().find(|t| t.id == id)) else { return };
+        glass::section_label(ui, "Einstellungen");
+        egui::Grid::new("trans-edit").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+            ui.label("Name");
+            ui.add(egui::TextEdit::singleline(&mut t.name).desired_width(f32::INFINITY));
+            ui.end_row();
+            ui.label("Art");
+            egui::ComboBox::from_id_salt("trans-kind-edit").selected_text(t.kind.label()).show_ui(ui, |ui| {
+                for k in TransitionKind::ALL {
+                    ui.selectable_value(&mut t.kind, k, k.label());
+                }
+            });
+            ui.end_row();
+            if t.kind != TransitionKind::Cut {
+                ui.label("Dauer");
+                ui.add(egui::DragValue::new(&mut t.duration_ms).range(50..=5000).speed(10).suffix(" ms"));
+                ui.end_row();
+            }
+            if matches!(t.kind, TransitionKind::Slide | TransitionKind::Swipe | TransitionKind::Wipe) {
+                ui.label("Richtung");
+                egui::ComboBox::from_id_salt("trans-dir").selected_text(t.direction.label()).show_ui(ui, |ui| {
+                    for d in Direction::ALL {
+                        ui.selectable_value(&mut t.direction, d, d.label());
+                    }
+                });
+                ui.end_row();
+            }
+            if t.kind == TransitionKind::Wipe {
+                ui.label("Weiche Kante");
+                ui.add(egui::Slider::new(&mut t.softness, 0.0..=1.0));
+                ui.end_row();
+            }
+            if t.kind == TransitionKind::FadeToColor {
+                ui.label("Farbe");
+                ui.color_edit_button_srgb(&mut t.color);
+                ui.end_row();
+            }
+        });
+        ui.add_space(6.0);
+        let tid = t.id;
+        if tid != current && glass::button(ui, &st.tex, "Als aktuellen Übergang verwenden", Some(glass::accent()), false, 0.0).clicked() {
+            current = tid;
+        }
+        ui.label(RichText::new("Pro Szene lässt sich ein eigener Übergang festlegen: Rechtsklick auf die Szene → „Übergang für diese Szene“.").size(10.5).color(glass::dim()));
+    });
+    if (list.clone(), current) != before {
+        let mut p = s.project.write();
+        p.settings.transitions = list;
+        p.settings.current_transition = current;
+        drop(p);
+        s.touch();
+    }
+}
+
+fn properties_extra(ui: &mut Ui, it: &mut crate::model::Item, st: &mut UiState) {
+    use crate::model::{BlendMode, ScaleFilter};
+    ui.add_space(8.0);
+    glass::section_label(ui, "Darstellung");
+    egui::Grid::new("look").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+        ui.label("Drehen");
+        ui.horizontal(|ui| {
+            for r in [0u16, 90, 180, 270] {
+                if ui.selectable_label(it.rotation == r, format!("{r}°")).clicked() && it.rotation != r {
+                    let swap = (it.rotation % 180 == 90) != (r % 180 == 90);
+                    it.rotation = r;
+                    if swap {
+                        let (cx, cy) = (it.x + it.w / 2.0, it.y + it.h / 2.0);
+                        std::mem::swap(&mut it.w, &mut it.h);
+                        it.x = (cx - it.w / 2.0).round();
+                        it.y = (cy - it.h / 2.0).round();
+                    }
+                }
+            }
+        });
+        ui.end_row();
+        ui.label("Spiegeln");
+        ui.horizontal(|ui| {
+            ui.toggle_value(&mut it.flip_h, "Horizontal");
+            ui.toggle_value(&mut it.flip_v, "Vertikal");
+        });
+        ui.end_row();
+        ui.label("Überblendmodus");
+        egui::ComboBox::from_id_salt("blend").selected_text(it.blend.label()).show_ui(ui, |ui| {
+            for b in BlendMode::ALL {
+                ui.selectable_value(&mut it.blend, b, b.label());
+            }
+        });
+        ui.end_row();
+        ui.label("Skalierung");
+        egui::ComboBox::from_id_salt("scalef").selected_text(it.scale_filter.label()).show_ui(ui, |ui| {
+            for f in ScaleFilter::ALL {
+                ui.selectable_value(&mut it.scale_filter, f, f.label());
+            }
+        });
+        ui.end_row();
+        ui.label("Einblenden");
+        ui.add(egui::DragValue::new(&mut it.show_fade_ms).range(0..=5000).speed(10).suffix(" ms"));
+        ui.end_row();
+        ui.label("Ausblenden");
+        ui.add(egui::DragValue::new(&mut it.hide_fade_ms).range(0..=5000).speed(10).suffix(" ms"));
+        ui.end_row();
+    });
+    ui.add_space(6.0);
+    let label = if it.filters.is_empty() { "Filter …".to_string() } else { format!("Filter ({}) …", it.filters.len()) };
+    if glass::button(ui, &st.tex, &label, None, false, 0.0).clicked() {
+        st.filters_for = Some(it.id);
+    }
 }

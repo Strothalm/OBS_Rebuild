@@ -4,6 +4,7 @@ use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, StrokeKind
 use std::f32::consts::PI;
 
 #[derive(Clone, Copy, PartialEq)]
+#[allow(dead_code)] // Vorrat an Symbolen
 pub enum Icon {
     Plus,
     Minus,
@@ -27,6 +28,25 @@ pub enum Icon {
     Color,
     Pattern,
     Warn,
+    Close,
+    Maximize,
+    Restore,
+    Minimize,
+    Chevron,
+    ChevronRight,
+    Play,
+    Dots,
+    Link,
+    Antenna,
+    Keyboard,
+    Person,
+    Wrench,
+    Record,
+    Folder,
+    Group,
+    Filter,
+    Transition,
+    Check,
 }
 
 fn arc(c: Pos2, r: f32, a0: f32, a1: f32) -> Vec<Pos2> {
@@ -142,6 +162,88 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 let a = [255u8, 170, 100][i];
                 p.rect_filled(r(*x, -5.5, x + 3.0, 5.5), CornerRadius::same(1), Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a));
             }
+        }
+        Icon::Close => {
+            p.line_segment([pt(-4.5, -4.5), pt(4.5, 4.5)], st);
+            p.line_segment([pt(-4.5, 4.5), pt(4.5, -4.5)], st);
+        }
+        Icon::Maximize => {
+            p.rect_stroke(r(-4.5, -4.5, 4.5, 4.5), CornerRadius::same((1.0 * u) as u8), st, StrokeKind::Middle);
+        }
+        Icon::Restore => {
+            p.rect_stroke(r(-4.5, -2.5, 2.5, 4.5), CornerRadius::same((1.0 * u) as u8), st, StrokeKind::Middle);
+            p.add(Shape::line(vec![pt(-2.5, -2.5), pt(-2.5, -4.5), pt(4.5, -4.5), pt(4.5, 2.5), pt(2.5, 2.5)], st));
+        }
+        Icon::Minimize => {
+            p.line_segment([pt(-4.5, 0.5), pt(4.5, 0.5)], st);
+        }
+        Icon::Chevron => {
+            p.add(Shape::line(vec![pt(-4.0, -2.0), pt(0.0, 2.0), pt(4.0, -2.0)], st));
+        }
+        Icon::ChevronRight => {
+            p.add(Shape::line(vec![pt(-2.0, -4.0), pt(2.0, 0.0), pt(-2.0, 4.0)], st));
+        }
+        Icon::Play => {
+            p.add(Shape::convex_polygon(vec![pt(-3.5, -5.0), pt(5.0, 0.0), pt(-3.5, 5.0)], color, Stroke::NONE));
+        }
+        Icon::Dots => {
+            for x in [-4.5f32, 0.0, 4.5] {
+                p.circle_filled(pt(x, 0.0), 1.3 * u, color);
+            }
+        }
+        Icon::Link => {
+            p.add(Shape::line(vec![pt(-6.0, -2.0), pt(5.0, -2.0)], st));
+            p.add(Shape::line(vec![pt(2.5, -4.5), pt(5.0, -2.0), pt(2.5, 0.5)], st));
+            p.add(Shape::line(vec![pt(6.0, 2.5), pt(-5.0, 2.5)], st));
+            p.add(Shape::line(vec![pt(-2.5, 0.0), pt(-5.0, 2.5), pt(-2.5, 5.0)], st));
+        }
+        Icon::Antenna => {
+            p.circle_filled(pt(0.0, -1.0), 1.5 * u, color);
+            p.line_segment([pt(0.0, 0.0), pt(0.0, 6.5)], st);
+            p.add(Shape::line(arc(pt(0.0, -1.0), 4.0 * u, PI * 0.75, PI * 1.25), st));
+            p.add(Shape::line(arc(pt(0.0, -1.0), 4.0 * u, -PI * 0.25, PI * 0.25), st));
+            p.add(Shape::line(arc(pt(0.0, -1.0), 7.0 * u, PI * 0.78, PI * 1.22), st));
+            p.add(Shape::line(arc(pt(0.0, -1.0), 7.0 * u, -PI * 0.22, PI * 0.22), st));
+        }
+        Icon::Keyboard => {
+            p.rect_stroke(r(-7.0, -4.0, 7.0, 4.5), CornerRadius::same((1.5 * u) as u8), st, StrokeKind::Middle);
+            for y in [-1.5f32, 1.0] {
+                for x in [-4.5f32, -1.5, 1.5, 4.5] {
+                    p.circle_filled(pt(x, y), 0.7 * u, color);
+                }
+            }
+            p.line_segment([pt(-3.0, 3.0), pt(3.0, 3.0)], Stroke::new(st.width * 0.8, color));
+        }
+        Icon::Person => {
+            p.circle_stroke(pt(0.0, -4.0), 2.2 * u, st);
+            p.add(Shape::line(vec![pt(-5.0, -0.5), pt(5.0, -0.5)], st));
+            p.add(Shape::line(vec![pt(0.0, -1.5), pt(0.0, 2.0), pt(-3.0, 6.5)], st));
+            p.line_segment([pt(0.0, 2.0), pt(3.0, 6.5)], st);
+        }
+        Icon::Wrench => {
+            p.line_segment([pt(-5.5, 5.5), pt(1.5, -1.5)], Stroke::new(st.width * 1.4, color));
+            p.add(Shape::line(arc(pt(3.0, -3.0), 3.2 * u, PI * 0.9, PI * 2.6), st));
+        }
+        Icon::Record => {
+            p.circle_stroke(c, 5.5 * u, st);
+            p.circle_filled(c, 3.0 * u, color);
+        }
+        Icon::Folder => {
+            p.add(Shape::closed_line(vec![pt(-7.0, -4.5), pt(-2.5, -4.5), pt(-1.0, -3.0), pt(7.0, -3.0), pt(7.0, 5.0), pt(-7.0, 5.0)], st));
+        }
+        Icon::Group => {
+            p.add(Shape::closed_line(vec![pt(-7.0, -4.5), pt(-2.5, -4.5), pt(-1.0, -3.0), pt(7.0, -3.0), pt(7.0, 5.0), pt(-7.0, 5.0)], st));
+            p.rect_filled(r(-3.5, -0.5, 3.5, 3.0), CornerRadius::same(1), color);
+        }
+        Icon::Filter => {
+            p.add(Shape::closed_line(vec![pt(-6.5, -5.0), pt(6.5, -5.0), pt(1.5, 1.0), pt(1.5, 6.0), pt(-1.5, 4.5), pt(-1.5, 1.0)], st));
+        }
+        Icon::Transition => {
+            p.rect_stroke(r(-7.0, -4.0, -1.0, 4.0), CornerRadius::same(1), st, StrokeKind::Middle);
+            p.rect_filled(r(1.0, -4.0, 7.0, 4.0), CornerRadius::same(1), color);
+        }
+        Icon::Check => {
+            p.add(Shape::line(vec![pt(-5.0, 0.0), pt(-1.5, 4.0), pt(5.5, -4.5)], st));
         }
         Icon::Warn => {
             p.add(Shape::closed_line(vec![pt(0.0, -6.0), pt(6.5, 5.5), pt(-6.5, 5.5)], st));

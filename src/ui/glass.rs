@@ -14,6 +14,22 @@ pub const OK: Color32 = Color32::from_rgb(52, 199, 120);
 pub const WARN: Color32 = Color32::from_rgb(240, 180, 60);
 
 static LIGHT: AtomicBool = AtomicBool::new(false);
+static CONTRAST: AtomicBool = AtomicBool::new(false);
+static CALM: AtomicBool = AtomicBool::new(false);
+
+pub fn set_high_contrast(on: bool) {
+    CONTRAST.store(on, Ordering::Relaxed);
+}
+pub fn high_contrast() -> bool {
+    CONTRAST.load(Ordering::Relaxed)
+}
+pub fn set_reduce_motion(on: bool) {
+    CALM.store(on, Ordering::Relaxed);
+}
+/// Blinken und Pulsieren abschalten (Barrierefreiheit).
+pub fn reduce_motion() -> bool {
+    CALM.load(Ordering::Relaxed)
+}
 
 pub fn set_light(on: bool) {
     LIGHT.store(on, Ordering::Relaxed);
@@ -24,6 +40,7 @@ pub fn is_light() -> bool {
 
 /// Vordergrund mit Deckkraft: im dunklen Design weiß, im hellen schwarz.
 pub fn fg(a: u8) -> Color32 {
+    let a = if high_contrast() { (a as u32 * 2).min(255) as u8 } else { a };
     if is_light() {
         Color32::from_black_alpha((a as f32 * 0.85) as u8)
     } else {
@@ -34,7 +51,12 @@ pub fn text() -> Color32 {
     if is_light() { Color32::from_rgb(22, 22, 26) } else { Color32::from_rgb(236, 236, 240) }
 }
 pub fn dim() -> Color32 {
-    if is_light() { Color32::from_rgb(110, 110, 120) } else { Color32::from_rgb(138, 138, 148) }
+    match (is_light(), high_contrast()) {
+        (true, false) => Color32::from_rgb(110, 110, 120),
+        (true, true) => Color32::from_rgb(50, 50, 60),
+        (false, false) => Color32::from_rgb(138, 138, 148),
+        (false, true) => Color32::from_rgb(205, 205, 215),
+    }
 }
 /// Einzige Akzentfarbe, sparsam eingesetzt.
 pub fn accent() -> Color32 {
@@ -400,6 +422,82 @@ pub fn fader_meter(ui: &mut Ui, tex: &Textures, volume_db: &mut f32, peak: [f32;
         p.line_segment([Pos2::new(hx, handle.top() + 6.0), Pos2::new(hx, handle.bottom() - 6.0)], Stroke::new(1.0, Color32::from_rgb(120, 130, 160)));
     }
     resp.on_hover_text(format!("{:+.1} dB · Doppelklick: 0 dB", volume_db))
+}
+
+/// Senkrechter Fader mit Pegel (L und R), wie im OBS-Mixer. Pegel steigen nach oben.
+pub fn fader_meter_v(ui: &mut Ui, volume_db: &mut f32, peak: [f32; 2], rms: [f32; 2], muted: bool, height: f32) -> Response {
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(64.0, height), Sense::click_and_drag());
+    let meter = Rect::from_min_max(Pos2::new(rect.left() + 24.0, rect.top() + 6.0), Pos2::new(rect.right() - 6.0, rect.bottom() - 6.0));
+    if resp.dragged() || resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let t = ((meter.bottom() - pos.y) / meter.height()).clamp(0.0, 1.0);
+            let mut db = pos_to_db(t);
+            if db.abs() < 0.8 {
+                db = 0.0;
+            }
+            *volume_db = db;
+            resp.mark_changed();
+        }
+    }
+    if resp.hovered() {
+        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll.abs() > 0.0 {
+            *volume_db = (*volume_db + scroll / 40.0).clamp(-60.0, 12.0);
+            resp.mark_changed();
+        }
+    }
+    if resp.double_clicked() {
+        *volume_db = 0.0;
+        resp.mark_changed();
+    }
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        p.rect_filled(meter.expand(3.0), CornerRadius::same(6), fg(10));
+        let lane_w = (meter.width() - 4.0) / 2.0;
+        for ch in 0..2 {
+            let x = meter.left() + ch as f32 * (lane_w + 4.0);
+            let lane = Rect::from_min_size(Pos2::new(x, meter.top()), Vec2::new(lane_w, meter.height()));
+            p.rect_filled(lane, CornerRadius::same(2), fg(8));
+            // Pegel als Segmente von unten nach oben: grün, gelb, rot.
+            let level = amp_to_pos(rms[ch]);
+            let seg = 3.0;
+            let mut y = lane.bottom();
+            while y > lane.top() {
+                let t = (lane.bottom() - y) / lane.height();
+                if t > level {
+                    break;
+                }
+                let c = if t > db_to_pos(-3.0) {
+                    REC
+                } else if t > db_to_pos(-12.0) {
+                    WARN
+                } else {
+                    OK
+                };
+                let c = if muted { with_alpha(c, 70) } else { c };
+                p.rect_filled(Rect::from_min_max(Pos2::new(lane.left(), (y - seg + 1.0).max(lane.top())), Pos2::new(lane.right(), y)), CornerRadius::ZERO, c);
+                y -= seg;
+            }
+            let py = lane.bottom() - lane.height() * amp_to_pos(peak[ch]);
+            if py < lane.bottom() - 1.0 {
+                p.line_segment([Pos2::new(lane.left(), py), Pos2::new(lane.right(), py)], Stroke::new(2.0, if peak[ch] > 0.97 { REC } else { fg(200) }));
+            }
+        }
+        // Skala links
+        for db in [6.0, 0.0, -6.0, -12.0, -24.0, -36.0, -48.0] {
+            let y = meter.bottom() - meter.height() * db_to_pos(db);
+            p.line_segment([Pos2::new(meter.left() - 5.0, y), Pos2::new(meter.left() - 2.0, y)], Stroke::new(1.0, fg(70)));
+            p.text(Pos2::new(meter.left() - 7.0, y), Align2::RIGHT_CENTER, format!("{db:.0}"), FontId::proportional(9.0), dim());
+        }
+        // Griff
+        let hy = meter.bottom() - meter.height() * db_to_pos(*volume_db);
+        let handle = Rect::from_center_size(Pos2::new(meter.center().x, hy), Vec2::new(meter.width() + 12.0, 10.0));
+        p.add(Shadow { offset: [0, 2], blur: 6, spread: 0, color: Color32::from_black_alpha(140) }.as_shape(handle, CornerRadius::same(4)));
+        p.rect_filled(handle, CornerRadius::same(4), Color32::from_rgb(245, 245, 248));
+        p.rect_stroke(handle, CornerRadius::same(4), Stroke::new(1.0, Color32::from_black_alpha(50)), StrokeKind::Inside);
+        p.line_segment([Pos2::new(handle.left() + 4.0, hy), Pos2::new(handle.right() - 4.0, hy)], Stroke::new(1.0, Color32::from_rgb(120, 125, 140)));
+    }
+    resp.on_hover_text(format!("{:+.1} dB · ziehen oder Mausrad · Doppelklick: 0 dB", volume_db))
 }
 
 /// Überschrift einer Karte mit optionalem Schalter rechts.

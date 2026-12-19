@@ -2,7 +2,7 @@
 
 use super::glass;
 use super::UiState;
-use crate::model::{Codec, RecordBackend, SourceKind};
+use crate::model::SourceKind;
 use crate::shared::Shared;
 use crate::sources::{self, Choice};
 use egui::RichText;
@@ -78,7 +78,6 @@ pub fn show(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
     add_dialog(ctx, s, st);
     share_dialog(ctx, s, st);
     offer_dialog(ctx, s, st);
-    settings_dialog(ctx, s, st);
 }
 
 fn add_dialog(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
@@ -162,169 +161,6 @@ fn add_dialog(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
     }
     if close {
         st.add_dialog = None;
-    }
-}
-
-fn settings_dialog(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
-    let Some(set) = st.settings.as_mut() else { return };
-    let mut close = false;
-    let mut apply = false;
-    glass_window("Einstellungen").show(ctx, |ui| {
-        ui.set_width(520.0);
-        glass::section_label(ui, "Video");
-        egui::Grid::new("set-video").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
-            ui.label("Auflösung");
-            egui::ComboBox::from_id_salt("res").selected_text(format!("{}×{}", set.width, set.height)).show_ui(ui, |ui| {
-                for (w, h) in [(1280, 720), (1600, 900), (1920, 1080), (2560, 1440), (1080, 1920)] {
-                    if ui.selectable_label(set.width == w && set.height == h, format!("{w}×{h}")).clicked() {
-                        set.width = w;
-                        set.height = h;
-                    }
-                }
-            });
-            ui.end_row();
-            ui.label("Bilder pro Sekunde");
-            ui.horizontal(|ui| {
-                for f in [30, 60] {
-                    ui.radio_value(&mut set.fps, f, f.to_string());
-                }
-            });
-            ui.end_row();
-            ui.label("Bitrate");
-            ui.add(egui::DragValue::new(&mut set.bitrate_kbps).range(500..=60000).speed(100).suffix(" kbit/s"));
-            ui.end_row();
-            ui.label("Codec");
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut set.codec, Codec::H264, "H.264 (überall abspielbar)");
-                ui.radio_value(&mut set.codec, Codec::Hevc, "HEVC (kleiner)");
-            });
-            ui.end_row();
-        });
-        ui.add_space(10.0);
-        glass::section_label(ui, "Aufnahme");
-        egui::Grid::new("set-rec").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
-            ui.label("Ordner");
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut set.record_dir).desired_width(300.0));
-                if ui.button("…").clicked() {
-                    if let Some(d) = rfd::FileDialog::new().pick_folder() {
-                        set.record_dir = d.to_string_lossy().to_string();
-                    }
-                }
-            });
-            ui.end_row();
-            ui.label("Encoder");
-            ui.horizontal(|ui| {
-                if cfg!(windows) {
-                    ui.radio_value(&mut set.record_backend, RecordBackend::Windows, "Windows-Hardware (MP4)");
-                }
-                ui.radio_value(&mut set.record_backend, RecordBackend::Ffmpeg, "ffmpeg (MKV)");
-            });
-            ui.end_row();
-        });
-        ui.add_space(10.0);
-        glass::section_label(ui, "Stream");
-        egui::Grid::new("set-stream").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
-            ui.label("Dienst");
-            ui.horizontal(|ui| {
-                if ui.button("Twitch").clicked() {
-                    set.stream_server = "rtmp://live.twitch.tv/app".into();
-                }
-                if ui.button("YouTube").clicked() {
-                    set.stream_server = "rtmp://a.rtmp.youtube.com/live2".into();
-                }
-                if ui.button("Kick").clicked() {
-                    set.stream_server = "rtmps://fa723fc1b171.global-contribute.live-video.net/app".into();
-                }
-                if ui.button("Facebook").clicked() {
-                    set.stream_server = "rtmps://live-api-s.facebook.com:443/rtmp".into();
-                }
-            });
-            ui.end_row();
-            ui.label("Server");
-            ui.add(egui::TextEdit::singleline(&mut set.stream_server).desired_width(340.0));
-            ui.end_row();
-            ui.label("Streamschlüssel");
-            ui.add(egui::TextEdit::singleline(&mut set.stream_key).password(true).desired_width(340.0));
-            ui.end_row();
-            ui.label("Weitere Ziele");
-            ui.add(
-                egui::TextEdit::multiline(&mut set.extra_streams)
-                    .hint_text("Eine Adresse pro Zeile, z. B.\nrtmp://server/app/schlüssel\nsrt://server:9000?streamid=…")
-                    .desired_rows(2)
-                    .desired_width(340.0),
-            );
-            ui.end_row();
-            ui.label("ffmpeg");
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut set.ffmpeg_path).hint_text("automatisch suchen").desired_width(300.0));
-                if ui.button("…").clicked() {
-                    if let Some(f) = rfd::FileDialog::new().pick_file() {
-                        set.ffmpeg_path = f.to_string_lossy().to_string();
-                    }
-                }
-            });
-            ui.end_row();
-        });
-        ui.label(
-            RichText::new("Unterstützt: RTMP, RTMPS, SRT, RIST, UDP und WHIP (http/https, braucht ffmpeg 7.1 oder neuer). Mit weiteren Zielen streamst du gleichzeitig überall hin, kodiert wird nur einmal. Für den Stream braucht Klarsicht ffmpeg.exe (neben Klarsicht.exe oder Pfad oben). Aufnahmen gehen unter Windows auch ohne.")
-                .size(11.0)
-                .color(glass::dim()),
-        );
-        ui.add_space(10.0);
-        glass::section_label(ui, "Design");
-        ui.horizontal(|ui| {
-            ui.radio_value(&mut set.light, false, "Schwarz (Standard)");
-            ui.radio_value(&mut set.light, true, "Hell");
-        });
-        ui.add_space(10.0);
-        glass::section_label(ui, "Sparsam");
-        ui.horizontal(|ui| {
-            glass::toggle(ui, &mut set.suspend_hidden);
-            ui.label("Quellen nicht sichtbarer Szenen anhalten (spart RAM und CPU)");
-        });
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            if glass::button(ui, &st.tex, "Übernehmen", Some(glass::accent()), true, 120.0).clicked() {
-                apply = true;
-                close = true;
-            }
-            if glass::button(ui, &st.tex, "Abbrechen", None, false, 100.0).clicked() {
-                close = true;
-            }
-        });
-    });
-    if apply {
-        let new = set.clone();
-        let busy = {
-            let o = s.outputs.lock();
-            o.rec.is_some() || o.stream.is_some()
-        };
-        let mut p = s.project.write();
-        let res_changed = p.settings.width != new.width || p.settings.height != new.height;
-        if busy && (res_changed || p.settings.fps != new.fps) {
-            drop(p);
-            st.toast("Auflösung und Bildrate lassen sich während Aufnahme oder Stream nicht ändern", true);
-            return;
-        }
-        if res_changed {
-            // Quellen proportional mitskalieren.
-            let (sx, sy) = (new.width as f32 / p.settings.width as f32, new.height as f32 / p.settings.height as f32);
-            for sc in p.scenes.iter_mut() {
-                for it in sc.items.iter_mut() {
-                    it.x *= sx;
-                    it.w *= sx;
-                    it.y *= sy;
-                    it.h *= sy;
-                }
-            }
-        }
-        p.settings = new;
-        drop(p);
-        s.touch();
-    }
-    if close {
-        st.settings = None;
     }
 }
 
