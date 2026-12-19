@@ -11,6 +11,7 @@ mod help;
 pub mod icons;
 mod on_air;
 mod settings;
+pub mod splash;
 mod panels;
 
 use crate::model::Settings;
@@ -194,6 +195,8 @@ impl UiState {
 
 pub struct App {
     shared: Arc<Shared>,
+    /// Ladebildschirm, solange die Werkzeuge vorgeladen werden.
+    splash: Option<splash::Splash>,
     dock: DockState<Tab>,
     st: UiState,
     saved_rev: u64,
@@ -319,6 +322,7 @@ impl App {
             hist_snapshot: String::new(),
             hist_seen_rev: 0,
             hist_changed: None,
+            splash: if std::env::var("KLARSICHT_DEMO").is_ok() { None } else { Some(splash::Splash::start(shared.project.read().settings.clone())) },
             shared,
             dock,
             saved_rev: rev,
@@ -822,6 +826,22 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Ladebildschirm: kleines Fenster, danach auf die normale Größe wechseln.
+        if let Some(sp) = &mut self.splash {
+            sp.draw(ui);
+            if sp.finished() {
+                for line in sp.summary() {
+                    self.shared.log(format!("Start: {line}"));
+                }
+                self.splash = None;
+                let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(Vec2::new(1920.0, 1080.0));
+                let size = Vec2::new(1440.0f32.min(monitor.x * 0.92), 900.0f32.min(monitor.y * 0.9));
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(980.0, 620.0).min(size)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(((monitor - size) / 2.0).to_pos2()));
+            }
+            return;
+        }
         let (want_light, look, hotkeys_now) = {
             let p = self.shared.project.read();
             (p.settings.light, p.settings.look.clone(), p.settings.hotkeys.clone())

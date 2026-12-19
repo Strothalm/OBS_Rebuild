@@ -70,7 +70,7 @@ Schlichtes Liquid-Glass-Design, standardmäßig schwarz, umschaltbar auf hell.
 
 ## Starten
 
-[`release/mlgrt-Broadcast v4.exe`](release/) herunterladen und starten, eine Installation ist nicht
+[`release/mlgrt-Broadcast v5.exe`](release/) herunterladen und starten, eine Installation ist nicht
 nötig. Für den Livestream muss `ffmpeg.exe` neben `Klarsicht.exe` liegen, oder du trägst den Pfad in den
 Einstellungen ein. Aufnahmen funktionieren auch ohne ffmpeg.
 

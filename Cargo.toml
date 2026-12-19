@@ -1,6 +1,6 @@
 [package]
 name = "mlgrt-broadcast"
-version = "4.0.0"
+version = "5.0.0"
 edition = "2021"
 description = "mlgrt-Broadcast – Studio zum Aufnehmen und Streamen mit Superquelle"
 

@@ -27,11 +27,15 @@ fn main() -> eframe::Result {
     feeds::spawn(shared.clone());
     watchdog::spawn(shared.clone());
 
+    // Start im kleinen Ladefenster (außer im Vorführmodus für Screenshots).
+    let demo = std::env::var("KLARSICHT_DEMO").is_ok();
+    let (size, min) = if demo { ([1440.0, 900.0], [980.0, 620.0]) } else { (ui::splash::SIZE, ui::splash::SIZE) };
     let options = eframe::NativeOptions {
+        centered: true,
         viewport: egui::ViewportBuilder::default()
             .with_title("mlgrt-Broadcast")
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([980.0, 620.0])
+            .with_inner_size(size)
+            .with_min_inner_size(min)
             .with_decorations(false)
             .with_transparent(true)
             .with_resizable(true),
