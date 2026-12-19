@@ -1,3 +1,4 @@
+#![allow(deprecated)] // egui::Id::new ist als veraltet markiert, aber für feste IDs weiterhin richtig.
 //! Klarsicht – schlankes Studio zum Aufnehmen und Streamen im Liquid-Glass-Look.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 

@@ -2,7 +2,9 @@
 
 mod dialogs;
 pub mod glass;
+mod help;
 pub mod icons;
+mod on_air;
 mod panels;
 
 use crate::model::Settings;
@@ -26,11 +28,13 @@ pub enum Tab {
     Controls,
     Stats,
     Collab,
+    OnAir,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 9] = [
+    pub const ALL: [Tab; 10] = [
         Tab::Preview,
+        Tab::OnAir,
         Tab::Scenes,
         Tab::Sources,
         Tab::Properties,
@@ -51,12 +55,13 @@ impl Tab {
             Tab::Controls => "Steuerung",
             Tab::Stats => "Statistik",
             Tab::Collab => "Zusammenarbeit",
+            Tab::OnAir => "ON AIR",
         }
     }
 }
 
 pub fn default_layout() -> DockState<Tab> {
-    let mut d = DockState::new(vec![Tab::Preview]);
+    let mut d = DockState::new(vec![Tab::Preview, Tab::OnAir]);
     let s = d.main_surface_mut();
     let [main, bottom] = s.split_below(NodeIndex::root(), 0.64, vec![Tab::Mixer, Tab::Effects]);
     let [_, right] = s.split_right(main, 0.78, vec![Tab::Controls, Tab::Collab, Tab::Stats]);
@@ -93,12 +98,21 @@ pub struct UiState {
     pub drag: Option<Drag>,
     pub add_dialog: Option<dialogs::AddDialog>,
     pub settings: Option<Settings>,
-    pub add_track: bool,
     pub toast: Option<Toast>,
     pub renaming: Option<(u64, String)>,
     pub translucent: bool,
     pub focus_tab: Option<Tab>,
     pub demo: bool,
+    pub tex_cache: std::collections::HashMap<u64, (egui::TextureHandle, u64)>,
+    pub on_air_visible: bool,
+    pub on_air_window: bool,
+    pub direct_mode: bool,
+    pub zoom: f32,
+    pub pan: Vec2,
+    pub tutorial: Option<usize>,
+    pub tutorial_never: bool,
+    pub show_keys: bool,
+    pub clipboard: Option<crate::model::Item>,
     pub net: Arc<crate::net::Net>,
     pub share: Option<dialogs::ShareDialog>,
     pub collab_name: String,
@@ -120,6 +134,11 @@ pub struct App {
     saved_rev: u64,
     last_save: Instant,
     layout_dirty_at: Option<Instant>,
+    undo: Vec<String>,
+    redo: Vec<String>,
+    hist_snapshot: String,
+    hist_seen_rev: u64,
+    hist_changed: Option<Instant>,
 }
 
 impl App {
@@ -155,7 +174,13 @@ impl App {
         if let Some(id) = selected_track {
             shared.audio.lock().spectrum_track = id;
         }
+        if std::env::var("KLARSICHT_DEMO").is_ok() {
+            // Für Vorführungen: zweite Szene in die Vorschau legen.
+            *shared.studio_scene.lock() = shared.project.read().scenes.get(1).map(|s| s.id);
+        }
         let rev = shared.rev();
+        let hide_tutorial = shared.project.read().settings.hide_tutorial
+            || (std::env::var("KLARSICHT_DEMO").is_ok() && std::env::var("KLARSICHT_TUTORIAL").is_err());
         Self {
             st: UiState {
                 tex: Textures::new(&cc.egui_ctx),
@@ -166,7 +191,6 @@ impl App {
                 drag: None,
                 add_dialog: None,
                 settings: None,
-                add_track: false,
                 toast: None,
                 renaming: None,
                 translucent,
@@ -178,7 +202,22 @@ impl App {
                 collab_code: format!("{:04}", (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0) / 7) % 10_000),
                 collab_addr: String::new(),
                 collab_port: crate::net::DEFAULT_PORT,
+                tex_cache: Default::default(),
+                on_air_visible: false,
+                on_air_window: false,
+                direct_mode: false,
+                zoom: 1.0,
+                pan: Vec2::ZERO,
+                tutorial: if hide_tutorial { None } else { Some(0) },
+                tutorial_never: hide_tutorial,
+                show_keys: false,
+                clipboard: None,
             },
+            undo: vec![],
+            redo: vec![],
+            hist_snapshot: String::new(),
+            hist_seen_rev: 0,
+            hist_changed: None,
             shared,
             dock,
             saved_rev: rev,
@@ -245,6 +284,10 @@ impl App {
                         ui.close();
                     }
                     ui.separator();
+                    if ui.button("Einstellungen …").clicked() {
+                        self.st.settings = Some(self.shared.project.read().settings.clone());
+                        ui.close();
+                    }
                     if ui.button("Zusammenarbeit …").clicked() {
                         self.st.focus_tab = Some(Tab::Collab);
                         ui.close();
@@ -275,13 +318,23 @@ impl App {
                     ui.label(egui::RichText::new("Tipp: Reiter an den Rand ziehen,\num ein Panel links, rechts, oben\noder unten anzudocken.").size(11.0).color(glass::dim()));
                 });
                 let _ = menu;
+                ui.menu_button(egui::RichText::new("Hilfe ▾").color(glass::dim()), |ui| {
+                    if ui.button("Einführung").clicked() {
+                        self.st.tutorial = Some(0);
+                        ui.close();
+                    }
+                    if ui.button("Tastenkürzel (F1)").clicked() {
+                        self.st.show_keys = true;
+                        ui.close();
+                    }
+                });
+                if ui.button(egui::RichText::new("ON AIR").color(glass::dim())).on_hover_text("Regie-Ansicht in eigenem Fenster (Strg+O)").clicked() {
+                    self.st.on_air_window = !self.st.on_air_window;
+                }
                 let light = glass::is_light();
                 if ui.button(egui::RichText::new(if light { "Dunkel" } else { "Hell" }).color(glass::dim())).on_hover_text("Design umschalten").clicked() {
                     self.shared.project.write().settings.light = !light;
                     self.shared.touch();
-                }
-                if ui.button(egui::RichText::new("Einstellungen").color(glass::dim())).clicked() {
-                    self.st.settings = Some(self.shared.project.read().settings.clone());
                 }
 
                 // Mitte: aktive Szene und Status.
@@ -363,32 +416,163 @@ impl App {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() {
-            return;
+        use egui::Key;
+        let typing = ctx.egui_wants_keyboard_input();
+        let (ctrl, shift) = ctx.input(|i| (i.modifiers.command, i.modifiers.shift));
+        let pressed = |k: Key| ctx.input(|i| i.key_pressed(k));
+        // Diese Kürzel gelten immer.
+        if pressed(Key::F1) {
+            self.st.show_keys = !self.st.show_keys;
         }
-        let (f9, f10, num) = ctx.input(|i| {
-            let mut num = None;
-            let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8, egui::Key::Num9];
-            for (n, k) in keys.iter().enumerate() {
-                if i.modifiers.ctrl && i.key_pressed(*k) {
-                    num = Some(n);
-                }
-            }
-            (i.key_pressed(egui::Key::F9), i.key_pressed(egui::Key::F10), num)
-        });
-        if f9 {
+        if pressed(Key::F9) {
             panels::toggle_recording(&self.shared, &mut self.st);
         }
-        if f10 {
+        if pressed(Key::F10) {
             panels::toggle_stream(&self.shared, &mut self.st);
         }
-        if let Some(n) = num {
+        if typing {
+            return;
+        }
+        if ctrl && pressed(Key::O) {
+            self.st.on_air_window = !self.st.on_air_window;
+        }
+        let keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+        for (n, k) in keys.iter().enumerate() {
+            if ctrl && pressed(*k) {
+                on_air::cut_to(&self.shared, n);
+            }
+        }
+        if ctrl && pressed(Key::Num0) {
+            self.st.zoom = 1.0;
+            self.st.pan = Vec2::ZERO;
+        }
+        if ctrl && pressed(Key::M) {
             let mut p = self.shared.project.write();
-            if n < p.scenes.len() {
-                p.active = n;
+            if let Some(t) = p.tracks.iter_mut().find(|t| matches!(t.kind, crate::model::TrackKind::Input { .. })) {
+                t.muted = !t.muted;
+                let msg = format!("{} {}", t.name, if t.muted { "stumm" } else { "an" });
                 drop(p);
                 self.shared.touch();
+                self.st.toast(msg, false);
             }
+        }
+        if ctrl && shift && pressed(Key::S) {
+            self.shared.screenshot.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.st.toast("Bildschirmfoto gespeichert (Aufnahmeordner)", false);
+            return;
+        }
+        if ctrl && pressed(Key::Z) {
+            self.undo_step(true);
+        }
+        if ctrl && (pressed(Key::Y) || (shift && pressed(Key::Z))) {
+            self.undo_step(false);
+        }
+        // Quellen-Kürzel wie in OBS
+        if let Some(id) = self.st.selected_item {
+            let (cw, ch) = {
+                let p = self.shared.project.read();
+                (p.settings.width as f32, p.settings.height as f32)
+            };
+            if ctrl && pressed(Key::C) {
+                self.st.clipboard = self.shared.project.write().find_item_mut(id).map(|i| i.clone());
+            }
+            if ctrl && pressed(Key::D) {
+                self.st.clipboard = self.shared.project.write().find_item_mut(id).map(|i| i.clone());
+                self.paste();
+            }
+            if ctrl && pressed(Key::E) {
+                self.st.focus_tab = Some(Tab::Properties);
+            }
+            let mut changed = false;
+            if let Some(it) = self.shared.project.write().find_item_mut(id) {
+                if ctrl && pressed(Key::F) {
+                    let sc = (cw / it.w).min(ch / it.h);
+                    it.w = (it.w * sc).round();
+                    it.h = (it.h * sc).round();
+                    it.x = ((cw - it.w) / 2.0).round();
+                    it.y = ((ch - it.h) / 2.0).round();
+                    changed = true;
+                }
+                if ctrl && !shift && pressed(Key::S) {
+                    it.x = 0.0;
+                    it.y = 0.0;
+                    it.w = cw;
+                    it.h = ch;
+                    changed = true;
+                }
+                if ctrl && pressed(Key::R) {
+                    it.crop = Default::default();
+                    it.opacity = 1.0;
+                    it.x = ((cw - it.w) / 2.0).round();
+                    it.y = ((ch - it.h) / 2.0).round();
+                    changed = true;
+                }
+            }
+            if changed {
+                self.shared.touch();
+            }
+        }
+        if ctrl && pressed(Key::V) {
+            self.paste();
+        }
+    }
+
+    fn paste(&mut self) {
+        let Some(mut it) = self.st.clipboard.clone() else { return };
+        let mut p = self.shared.project.write();
+        it.id = p.new_id();
+        it.x += 20.0;
+        it.y += 20.0;
+        let id = it.id;
+        if let Some(sc) = p.active_scene_mut() {
+            sc.items.push(it);
+        }
+        drop(p);
+        self.shared.touch();
+        self.st.selected_item = Some(id);
+    }
+
+    /// Verlauf für Rückgängig/Wiederholen (nur Szenen und Quellen).
+    fn track_history(&mut self) {
+        let rev = self.shared.rev();
+        if rev != self.hist_seen_rev {
+            self.hist_seen_rev = rev;
+            self.hist_changed = Some(Instant::now());
+        }
+        if self.st.drag.is_some() {
+            return;
+        }
+        if self.hist_changed.is_some_and(|t| t.elapsed() > Duration::from_millis(350)) || self.hist_snapshot.is_empty() {
+            self.hist_changed = None;
+            let now = serde_json::to_string(&self.shared.project.read().scenes).unwrap_or_default();
+            if now != self.hist_snapshot {
+                if !self.hist_snapshot.is_empty() {
+                    self.undo.push(std::mem::take(&mut self.hist_snapshot));
+                    if self.undo.len() > 80 {
+                        self.undo.remove(0);
+                    }
+                    self.redo.clear();
+                }
+                self.hist_snapshot = now;
+            }
+        }
+    }
+
+    fn undo_step(&mut self, back: bool) {
+        let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
+        let Some(state) = from.pop() else {
+            self.st.toast(if back { "Nichts rückgängig zu machen" } else { "Nichts zu wiederholen" }, false);
+            return;
+        };
+        to.push(std::mem::replace(&mut self.hist_snapshot, state.clone()));
+        if let Ok(scenes) = serde_json::from_str::<Vec<crate::model::Scene>>(&state) {
+            let mut p = self.shared.project.write();
+            p.scenes = scenes;
+            p.active = p.active.min(p.scenes.len().saturating_sub(1));
+            drop(p);
+            self.shared.touch();
+            self.hist_seen_rev = self.shared.rev();
+            self.hist_changed = None;
         }
     }
 
@@ -509,6 +693,39 @@ impl eframe::App for App {
         }
 
         dialogs::show(&ctx, &self.shared, &mut self.st);
+        help::tutorial(&ctx, &self.shared, &mut self.st);
+        help::shortcuts(&ctx, &mut self.st);
+
+        // ON AIR in eigenem Fenster (z. B. auf einem zweiten Bildschirm).
+        if self.st.on_air_window {
+            let shared = self.shared.clone();
+            let st = &mut self.st;
+            ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of("klarsicht-onair"),
+                egui::ViewportBuilder::default().with_title("Klarsicht – ON AIR").with_inner_size([1280.0, 800.0]).with_min_inner_size([800.0, 500.0]),
+                |ui, _class| {
+                    let r = ui.max_rect();
+                    glass::background(ui.painter(), r, false, 0.0);
+                    egui::CentralPanel::no_frame().show(ui, |ui| {
+                        egui::Frame::new().inner_margin(16.0).show(ui, |ui| on_air::show(ui, &shared, st));
+                    });
+                    on_air::keys(ui.ctx(), &shared, st);
+                    if ui.input(|i| i.viewport().close_requested()) || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        st.on_air_window = false;
+                    }
+                },
+            );
+        }
+        if self.st.on_air_visible && !self.st.on_air_window {
+            // ON AIR als Reiter im Hauptfenster: Leertaste/Zahlen gelten, wenn die Vorschau nicht bearbeitet wird.
+            on_air::keys(&ctx, &self.shared, &mut self.st);
+        }
+        // Vorschauszene nur rendern, solange ON AIR zu sehen ist (spart Rechenzeit).
+        if !self.st.on_air_visible {
+            *self.shared.studio_scene.lock() = None;
+        }
+        self.st.on_air_visible = false;
+        self.track_history();
         self.resize_edges(&ctx);
 
         // Kurze Meldungen unten in der Mitte.

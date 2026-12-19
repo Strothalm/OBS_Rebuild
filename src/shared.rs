@@ -67,9 +67,6 @@ pub struct Stats {
     pub fps: f32,
     pub render_ms: f32,
     pub dropped: u64,
-    pub rec_secs: f64,
-    pub stream_secs: f64,
-    pub stream_kbps: f32,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -101,6 +98,17 @@ pub struct Shared {
     pub outputs: Mutex<crate::output::Outputs>,
     pub repaint: Mutex<Option<egui::Context>>,
     pub log: Mutex<Vec<String>>,
+    /// Studio-Modus: Szene, die gerade vorbereitet (aber noch nicht gesendet) wird.
+    pub studio_scene: Mutex<Option<u64>>,
+    pub studio_preview: Mutex<Preview>,
+    /// Miniaturbilder je Szene (zuletzt gesehen).
+    pub thumbs: Mutex<HashMap<u64, Preview>>,
+    /// Vorschau in voller Auflösung liefern (beim Hineinzoomen).
+    pub preview_full: std::sync::atomic::AtomicBool,
+    /// Fortschritt eines laufenden Übergangs (0..1).
+    pub transition_progress: Mutex<Option<f32>>,
+    /// Bildschirmfoto der Ausgabe anfordern.
+    pub screenshot: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -115,6 +123,12 @@ impl Shared {
             outputs: Mutex::new(crate::output::Outputs::default()),
             repaint: Mutex::new(None),
             log: Mutex::new(Vec::new()),
+            studio_scene: Mutex::new(None),
+            studio_preview: Mutex::new(Preview::default()),
+            thumbs: Mutex::new(HashMap::new()),
+            preview_full: std::sync::atomic::AtomicBool::new(false),
+            transition_progress: Mutex::new(None),
+            screenshot: std::sync::atomic::AtomicBool::new(false),
         })
     }
 

@@ -1,8 +1,8 @@
 //! Setzt die aktive Szene in festem Takt zu einem Bild zusammen, verteilt es an
 //! Vorschau und Ausgaben und blendet beim Szenenwechsel über.
 
-use crate::model::{Item, SourceKind};
-use crate::shared::Shared;
+use crate::model::{Item, SourceKind, TransitionKind};
+use crate::shared::{Preview, Shared};
 use crate::sources::SourceManager;
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
@@ -28,73 +28,38 @@ pub fn spawn(shared: Arc<Shared>) {
         .expect("Compositor-Thread");
 }
 
-fn run(shared: Arc<Shared>) {
-    let mut mgr = SourceManager::default();
-    let mut resizer = Resizer::new();
-    let mut caches: HashMap<u64, Cache> = HashMap::new();
-    let mut canvas: Vec<u8> = Vec::new();
-    let mut frozen: Vec<u8> = Vec::new();
-    let mut transition: Option<(Instant, Duration)> = None;
-    let mut last_scene: Option<u64> = None;
-    let mut preview_buf: Vec<u8> = Vec::new();
-    let t0 = Instant::now();
-    let mut next = Instant::now();
-    let mut fps_count = 0u32;
-    let mut fps_t = Instant::now();
-    let mut render_acc = 0.0f32;
+/// Werkzeuge, die beim Zeichnen einer Szene gebraucht werden.
+struct Painter {
+    mgr: SourceManager,
+    resizer: Resizer,
+    caches: HashMap<u64, Cache>,
+    slot_map: HashMap<u64, Arc<crate::shared::SourceSlot>>,
+    fits: Vec<(u64, f32, f32)>,
+    used: Vec<u64>,
+}
 
-    loop {
-        let started = Instant::now();
-        // --- Momentaufnahme des Projekts (Lock nur kurz halten)
-        let (cw, ch, fps, items, scene_id, trans_ms, suspend, other_kinds) = {
-            let p = shared.project.read();
-            let s = &p.settings;
-            let scene = p.active_scene();
-            let items: Vec<Item> = scene.map(|s| s.items.clone()).unwrap_or_default();
-            let other: Vec<SourceKind> = if s.suspend_hidden {
-                vec![]
-            } else {
-                p.scenes.iter().flat_map(|s| s.items.iter().map(|i| i.kind.clone())).collect()
-            };
-            (s.width.max(16), s.height.max(16), s.fps.clamp(10, 120), items, scene.map(|s| s.id), s.transition_ms, s.suspend_hidden, other)
-        };
-        let frame_dur = Duration::from_secs_f64(1.0 / fps as f64);
-        let size = (cw * ch * 4) as usize;
-        if canvas.len() != size {
-            canvas = vec![0; size];
-            frozen.clear();
-            caches.clear();
-        }
-
-        // --- Szenenwechsel: letztes Bild einfrieren und überblenden
-        if last_scene.is_some() && last_scene != scene_id && trans_ms > 0 {
-            frozen.clear();
-            frozen.extend_from_slice(&canvas);
-            transition = Some((Instant::now(), Duration::from_millis(trans_ms as u64)));
-        }
-        last_scene = scene_id;
-
-        // --- Zeichnen
-        // Schwarz löschen, außer die unterste Ebene deckt ohnehin alles ab.
+impl Painter {
+    /// Zeichnet eine Szene. `scale` verkleinert alle Positionen (für die Vorschau im Studio-Modus).
+    fn scene(&mut self, items: &[Item], canvas: &mut [u8], cw: u32, ch: u32, scale: f32) {
+        let full_w = cw as f32 / scale;
+        let full_h = ch as f32 / scale;
         let covered = items.first().is_some_and(|i| {
-            i.visible && i.opacity >= 1.0 && i.x <= 0.0 && i.y <= 0.0 && i.x + i.w >= cw as f32 && i.y + i.h >= ch as f32
+            i.visible && i.opacity >= 1.0 && i.x <= 0.0 && i.y <= 0.0 && i.x + i.w >= full_w && i.y + i.h >= full_h
                 && matches!(i.kind, SourceKind::Color { color } if color[3] == 255)
         });
         if !covered {
-            fill(&mut canvas, cw, (0, 0, cw as i32, ch as i32), [0, 0, 0, 255], 1.0);
+            fill(canvas, cw, (0, 0, cw as i32, ch as i32), [0, 0, 0, 255], 1.0);
         }
-        let mut fits: Vec<(u64, f32, f32)> = Vec::new();
-        let mut slot_map = HashMap::new();
-        for item in &items {
+        for item in items {
+            let (x, y, w, h) = rect_i(item, scale);
             if let SourceKind::Color { color } = item.kind {
                 if item.visible {
-                    let r = rect_i(item, cw, ch);
-                    fill(&mut canvas, cw, r, color, item.opacity);
+                    fill(canvas, cw, (x, y, w, h), color, item.opacity);
                 }
                 continue;
             }
-            let Some(slot) = mgr.need(&item.kind) else { continue };
-            slot_map.insert(item.id, slot.clone());
+            let Some(slot) = self.mgr.need(&item.kind) else { continue };
+            self.slot_map.insert(item.id, slot.clone());
             if !item.visible {
                 continue;
             }
@@ -104,9 +69,8 @@ fn run(shared: Arc<Shared>) {
                 continue;
             }
             if item.fit_pending {
-                fits.push((item.id, frame.w as f32, frame.h as f32));
+                self.fits.push((item.id, frame.w as f32, frame.h as f32));
             }
-            let (x, y, w, h) = rect_i(item, cw, ch);
             if w <= 0 || h <= 0 {
                 continue;
             }
@@ -116,7 +80,10 @@ fn run(shared: Arc<Shared>) {
                 (item.crop.right.max(0.0) as u32).min(frame.w - 1),
                 (item.crop.bottom.max(0.0) as u32).min(frame.h - 1),
             ];
-            let entry = caches.entry(item.id).or_insert(Cache { seq: 0, w: 0, h: 0, crop: [0; 4], data: vec![], has_alpha: false });
+            // Eigener Zwischenspeicher je Ziel-Größe, damit Programm und Vorschau sich nicht stören.
+            let key = item.id ^ ((w as u64) << 40) ^ ((h as u64) << 52);
+            self.used.push(key);
+            let entry = self.caches.entry(key).or_insert(Cache { seq: 0, w: 0, h: 0, crop: [0; 4], data: vec![], has_alpha: false });
             if entry.seq != frame.seq || entry.w != w as u32 || entry.h != h as u32 || entry.crop != crop {
                 let need = (w * h * 4) as usize;
                 entry.data.resize(need, 0);
@@ -132,7 +99,7 @@ fn run(shared: Arc<Shared>) {
                         .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
                         .crop(crop[0] as f64, crop[1] as f64, sw as f64, sh as f64)
                         .use_alpha(frame.has_alpha);
-                    let _ = resizer.resize(&src, &mut dst, &opts);
+                    let _ = self.resizer.resize(&src, &mut dst, &opts);
                 }
                 entry.seq = frame.seq;
                 entry.w = w as u32;
@@ -141,20 +108,141 @@ fn run(shared: Arc<Shared>) {
                 entry.has_alpha = frame.has_alpha;
             }
             drop(guard);
-            let e = caches.get(&item.id).unwrap();
-            blit(&mut canvas, cw, ch, &e.data, e.w, e.h, x, y, item.opacity, e.has_alpha);
+            let e = &self.caches[&key];
+            blit(canvas, cw, ch, &e.data, e.w, e.h, x, y, item.opacity, e.has_alpha);
         }
+    }
+
+    fn shrink(&mut self, src: &[u8], sw: u32, sh: u32, dst: &mut Vec<u8>, dw: u32, dh: u32) {
+        dst.resize((dw * dh * 4) as usize, 0);
+        if dw == sw && dh == sh {
+            dst.copy_from_slice(src);
+        } else if let (Ok(s), Ok(mut d)) = (ImageRef::new(sw, sh, src, PixelType::U8x4), Image::from_slice_u8(dw, dh, dst, PixelType::U8x4)) {
+            let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear)).use_alpha(false);
+            let _ = self.resizer.resize(&s, &mut d, &opts);
+        }
+    }
+}
+
+fn publish(target: &parking_lot::Mutex<Preview>, w: u32, h: u32, buf: &mut Vec<u8>) {
+    put(&mut target.lock(), w, h, buf);
+}
+
+fn put(pv: &mut Preview, w: u32, h: u32, buf: &mut Vec<u8>) {
+    pv.w = w;
+    pv.h = h;
+    std::mem::swap(&mut pv.data, buf);
+    pv.seq += 1;
+}
+
+pub const THUMB_W: u32 = 320;
+
+fn run(shared: Arc<Shared>) {
+    let mut pt = Painter {
+        mgr: SourceManager::default(),
+        resizer: Resizer::new(),
+        caches: HashMap::new(),
+        slot_map: HashMap::new(),
+        fits: vec![],
+        used: vec![],
+    };
+    let mut canvas: Vec<u8> = Vec::new();
+    let mut frozen: Vec<u8> = Vec::new();
+    let mut studio_canvas: Vec<u8> = Vec::new();
+    let mut transition: Option<(Instant, Duration, TransitionKind)> = None;
+    let mut last_scene: Option<u64> = None;
+    let mut preview_buf: Vec<u8> = Vec::new();
+    let mut studio_buf: Vec<u8> = Vec::new();
+    let mut thumb_buf: Vec<u8> = Vec::new();
+    let mut last_thumb = Instant::now() - Duration::from_secs(10);
+    let t0 = Instant::now();
+    let mut next = Instant::now();
+    let mut fps_count = 0u32;
+    let mut fps_t = Instant::now();
+    let mut render_acc = 0.0f32;
+
+    loop {
+        let started = Instant::now();
+        // --- Momentaufnahme des Projekts (Lock nur kurz halten)
+        let studio_id = *shared.studio_scene.lock();
+        let (cw, ch, fps, items, scene_id, trans_ms, trans_kind, suspend, other_kinds, studio_items) = {
+            let p = shared.project.read();
+            let s = &p.settings;
+            let scene = p.active_scene();
+            let items: Vec<Item> = scene.map(|s| s.items.clone()).unwrap_or_default();
+            let other: Vec<SourceKind> = if s.suspend_hidden {
+                vec![]
+            } else {
+                p.scenes.iter().flat_map(|s| s.items.iter().map(|i| i.kind.clone())).collect()
+            };
+            let studio_items = studio_id.and_then(|id| p.scenes.iter().find(|s| s.id == id)).map(|s| (s.id, s.items.clone()));
+            (
+                s.width.max(16),
+                s.height.max(16),
+                s.fps.clamp(10, 120),
+                items,
+                scene.map(|s| s.id),
+                s.transition_ms,
+                s.transition_kind,
+                s.suspend_hidden,
+                other,
+                studio_items,
+            )
+        };
+        let frame_dur = Duration::from_secs_f64(1.0 / fps as f64);
+        let size = (cw * ch * 4) as usize;
+        if canvas.len() != size {
+            canvas = vec![0; size];
+            frozen.clear();
+            pt.caches.clear();
+        }
+
+        // --- Szenenwechsel: letztes Bild einfrieren und überblenden
+        if last_scene.is_some() && last_scene != scene_id && trans_ms > 0 && trans_kind != TransitionKind::Cut {
+            frozen.clear();
+            frozen.extend_from_slice(&canvas);
+            transition = Some((Instant::now(), Duration::from_millis(trans_ms as u64), trans_kind));
+        }
+        last_scene = scene_id;
+
+        // --- Programm zeichnen
+        pt.fits.clear();
+        pt.used.clear();
+        pt.slot_map.clear();
+        pt.scene(&items, &mut canvas, cw, ch, 1.0);
+
+        // --- Studio-Modus: Vorschauszene in halber Größe zeichnen
+        let sw = (cw / 2).max(16);
+        let sh = (ch as u64 * sw as u64 / cw as u64).max(1) as u32;
+        if let Some((sid, sitems)) = &studio_items {
+            studio_canvas.resize((sw * sh * 4) as usize, 0);
+            pt.scene(sitems, &mut studio_canvas, sw, sh, sw as f32 / cw as f32);
+            let mut tmp = std::mem::take(&mut studio_buf);
+            tmp.clear();
+            tmp.extend_from_slice(&studio_canvas);
+            publish(&shared.studio_preview, sw, sh, &mut tmp);
+            studio_buf = tmp;
+            if last_thumb.elapsed() > Duration::from_millis(900) {
+                let th = (sh as u64 * THUMB_W as u64 / sw as u64).max(1) as u32;
+                let src = std::mem::take(&mut studio_canvas);
+                pt.shrink(&src, sw, sh, &mut thumb_buf, THUMB_W, th);
+                studio_canvas = src;
+                put(shared.thumbs.lock().entry(*sid).or_default(), THUMB_W, th, &mut thumb_buf);
+            }
+        }
+
         for k in &other_kinds {
-            mgr.need(k);
+            pt.mgr.need(k);
         }
-        mgr.collect(!suspend);
-        caches.retain(|id, _| items.iter().any(|i| i.id == *id));
-        *shared.slots.lock() = slot_map;
+        pt.mgr.collect(!suspend);
+        let used = std::mem::take(&mut pt.used);
+        pt.caches.retain(|k, _| used.contains(k));
+        *shared.slots.lock() = std::mem::take(&mut pt.slot_map);
 
         // Neue Quellen auf ihr Seitenverhältnis bringen.
-        if !fits.is_empty() {
+        if !pt.fits.is_empty() {
             let mut p = shared.project.write();
-            for (id, sw, sh) in fits {
+            for (id, sw, sh) in pt.fits.drain(..) {
                 if let Some(it) = p.find_item_mut(id) {
                     let cx = it.x + it.w / 2.0;
                     let cy = it.y + it.h / 2.0;
@@ -170,42 +258,52 @@ fn run(shared: Arc<Shared>) {
             shared.touch();
         }
 
-        // --- Überblendung
-        if let Some((start, dur)) = transition {
+        // --- Übergang
+        if let Some((start, dur, kind)) = transition {
             let t = start.elapsed().as_secs_f32() / dur.as_secs_f32().max(0.001);
             if t >= 1.0 || frozen.len() != canvas.len() {
                 transition = None;
             } else {
-                let a = (t * t * (3.0 - 2.0 * t) * 256.0) as u32; // weiche Kurve
-                for (c, f) in canvas.iter_mut().zip(frozen.iter()) {
-                    *c = ((*c as u32 * a + *f as u32 * (256 - a)) >> 8) as u8;
-                }
+                apply_transition(&mut canvas, &frozen, cw, ch, kind, t * t * (3.0 - 2.0 * t));
             }
         }
+        *shared.transition_progress.lock() = transition.map(|(s, d, _)| (s.elapsed().as_secs_f32() / d.as_secs_f32().max(0.001)).min(1.0));
 
         // --- Ausgaben
         let ts = t0.elapsed();
         shared.outputs.lock().push_video(&canvas, cw, ch, ts);
-
-        // --- Vorschau verkleinern
-        let pw = PREVIEW_W.min(cw);
-        let ph = (ch as u64 * pw as u64 / cw as u64).max(1) as u32;
-        preview_buf.resize((pw * ph * 4) as usize, 0);
-        if pw == cw {
-            preview_buf.copy_from_slice(&canvas);
-        } else if let (Ok(src), Ok(mut dst)) = (
-            ImageRef::new(cw, ch, &canvas, PixelType::U8x4),
-            Image::from_slice_u8(pw, ph, &mut preview_buf, PixelType::U8x4),
-        ) {
-            let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear)).use_alpha(false);
-            let _ = resizer.resize(&src, &mut dst, &opts);
+        if shared.screenshot.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            let data = canvas.clone();
+            let dir = shared.project.read().settings.record_dir.clone();
+            let sh = shared.clone();
+            std::thread::spawn(move || {
+                let path = std::path::Path::new(&dir).join(format!("Klarsicht {}.png", crate::output::timestamp()));
+                match image::RgbaImage::from_raw(cw, ch, data).map(|img| img.save(&path)) {
+                    Some(Ok(())) => sh.log(format!("Bildschirmfoto: {}", path.display())),
+                    _ => sh.log("Bildschirmfoto konnte nicht gespeichert werden"),
+                }
+            });
         }
-        {
-            let mut pv = shared.preview.lock();
-            pv.w = pw;
-            pv.h = ph;
-            std::mem::swap(&mut pv.data, &mut preview_buf);
-            pv.seq += 1;
+
+        // --- Vorschau (beim Hineinzoomen in voller Auflösung)
+        let full = shared.preview_full.load(std::sync::atomic::Ordering::Relaxed);
+        let pw = if full { cw } else { PREVIEW_W.min(cw) };
+        let ph = (ch as u64 * pw as u64 / cw as u64).max(1) as u32;
+        let src = std::mem::take(&mut canvas);
+        pt.shrink(&src, cw, ch, &mut preview_buf, pw, ph);
+        canvas = src;
+        publish(&shared.preview, pw, ph, &mut preview_buf);
+
+        // Miniaturbild der laufenden Szene (für Szenenlisten und ON AIR).
+        if last_thumb.elapsed() > Duration::from_millis(900) {
+            last_thumb = Instant::now();
+            if let Some(id) = scene_id {
+                let th = (ch as u64 * THUMB_W as u64 / cw as u64).max(1) as u32;
+                let src = std::mem::take(&mut canvas);
+                pt.shrink(&src, cw, ch, &mut thumb_buf, THUMB_W, th);
+                canvas = src;
+                put(shared.thumbs.lock().entry(id).or_default(), THUMB_W, th, &mut thumb_buf);
+            }
         }
         shared.request_repaint();
 
@@ -236,8 +334,56 @@ fn run(shared: Arc<Shared>) {
     }
 }
 
-fn rect_i(item: &Item, _cw: u32, _ch: u32) -> (i32, i32, i32, i32) {
-    (item.x.round() as i32, item.y.round() as i32, item.w.round() as i32, item.h.round() as i32)
+/// Mischt altes (eingefrorenes) und neues Bild. `t` läuft von 0 bis 1.
+fn apply_transition(canvas: &mut [u8], frozen: &[u8], cw: u32, ch: u32, kind: TransitionKind, t: f32) {
+    let row = (cw * 4) as usize;
+    match kind {
+        TransitionKind::Cut => {}
+        TransitionKind::Fade => {
+            let a = (t * 256.0) as u32;
+            for (c, f) in canvas.iter_mut().zip(frozen.iter()) {
+                *c = ((*c as u32 * a + *f as u32 * (256 - a)) >> 8) as u8;
+            }
+        }
+        TransitionKind::Wipe => {
+            // Neues Bild wird von links nach rechts mit weicher Kante aufgedeckt.
+            let edge = t * (cw as f32 + 80.0) - 40.0;
+            for y in 0..ch as usize {
+                for x in 0..cw as usize {
+                    let k = ((edge - x as f32) / 40.0 * 0.5 + 0.5).clamp(0.0, 1.0);
+                    if k >= 1.0 {
+                        continue;
+                    }
+                    let a = (k * 256.0) as u32;
+                    let i = y * row + x * 4;
+                    for c in 0..3 {
+                        canvas[i + c] = ((canvas[i + c] as u32 * a + frozen[i + c] as u32 * (256 - a)) >> 8) as u8;
+                    }
+                }
+            }
+        }
+        TransitionKind::Slide => {
+            // Altes Bild schiebt nach links hinaus, neues kommt von rechts.
+            let shift = (t * cw as f32) as usize;
+            let mut line = vec![0u8; row];
+            for y in 0..ch as usize {
+                let r = y * row;
+                let keep_old = (cw as usize - shift) * 4;
+                line[..keep_old].copy_from_slice(&frozen[r + shift * 4..r + row]);
+                line[keep_old..].copy_from_slice(&canvas[r..r + shift * 4]);
+                canvas[r..r + row].copy_from_slice(&line);
+            }
+        }
+    }
+}
+
+fn rect_i(item: &Item, scale: f32) -> (i32, i32, i32, i32) {
+    (
+        (item.x * scale).round() as i32,
+        (item.y * scale).round() as i32,
+        (item.w * scale).round() as i32,
+        (item.h * scale).round() as i32,
+    )
 }
 
 fn fill(canvas: &mut [u8], cw: u32, (x, y, w, h): (i32, i32, i32, i32), color: [u8; 4], opacity: f32) {
@@ -317,6 +463,21 @@ mod tests {
         let filled = canvas.chunks(4).filter(|p| p[0] == 255).count();
         assert_eq!(filled, 4);
         blit(&mut canvas, 4, 4, &src, 3, 3, -5, -5, 1.0, false);
+    }
+
+    #[test]
+    fn transitions_start_old_and_end_new() {
+        let (w, h) = (8u32, 2u32);
+        let old = vec![0u8; (w * h * 4) as usize];
+        let new = vec![200u8; (w * h * 4) as usize];
+        for kind in [TransitionKind::Fade, TransitionKind::Slide, TransitionKind::Wipe] {
+            let mut c = new.clone();
+            apply_transition(&mut c, &old, w, h, kind, 0.0);
+            assert!(c[0] < 30, "{kind:?} beginnt nicht mit dem alten Bild");
+            let mut c = new.clone();
+            apply_transition(&mut c, &old, w, h, kind, 0.999);
+            assert!(c[((w - 1) * 4) as usize] > 170, "{kind:?} endet nicht mit dem neuen Bild");
+        }
     }
 
     #[test]

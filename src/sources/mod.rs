@@ -61,10 +61,6 @@ impl SourceManager {
         let now = Instant::now();
         self.runtimes.retain(|_, rt| now.duration_since(rt.last_needed) < GRACE);
     }
-
-    pub fn running(&self) -> usize {
-        self.runtimes.len()
-    }
 }
 
 fn stop_flag() -> (Arc<AtomicBool>, Box<dyn FnOnce() + Send>) {

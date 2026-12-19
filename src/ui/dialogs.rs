@@ -60,7 +60,7 @@ impl AddDialog {
     }
 }
 
-fn glass_window(title: &str) -> egui::Window<'_> {
+pub fn glass_window(title: &str) -> egui::Window<'_> {
     egui::Window::new(RichText::new(title).strong())
         .collapsible(false)
         .resizable(false)

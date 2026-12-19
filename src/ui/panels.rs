@@ -92,6 +92,7 @@ impl TabViewer for Viewer<'_> {
             Tab::Controls => controls(ui, self.s, self.st),
             Tab::Stats => stats(ui, self.s),
             Tab::Collab => collab(ui, self.s, self.st),
+            Tab::OnAir => super::on_air::show(ui, self.s, self.st),
         }
     }
 }
@@ -115,11 +116,39 @@ fn preview(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
         }
     }
     let avail = ui.available_rect_before_wrap();
-    let scale = (avail.width() / cw).min(avail.height() / ch);
-    let size = Vec2::new(cw * scale, ch * scale);
-    let img_rect = Rect::from_center_size(avail.center(), size);
     let resp = ui.allocate_rect(avail, Sense::click_and_drag());
-    let p = ui.painter();
+
+    // --- Zoom (nur Ansicht, die Ausgabe bleibt unverändert)
+    let fit = (avail.width() / cw).min(avail.height() / ch);
+    if resp.hovered() {
+        // egui wandelt Strg + Mausrad (und Touchpad-Zoom) in einen Zoomfaktor um.
+        let (factor, pos) = ui.input(|i| (i.zoom_delta(), i.pointer.hover_pos()));
+        if (factor - 1.0).abs() > 1e-4 {
+            let old = st.zoom;
+            st.zoom = (st.zoom * factor.powf(0.6)).clamp(1.0, 12.0);
+            // Um den Mauszeiger zoomen.
+            if let Some(pos) = pos {
+                let rel = pos - avail.center() - st.pan;
+                st.pan -= rel * (st.zoom / old - 1.0);
+            }
+        }
+    }
+    let panning = resp.dragged_by(egui::PointerButton::Middle) || (resp.dragged_by(egui::PointerButton::Primary) && ui.input(|i| i.key_down(egui::Key::Space)));
+    if panning {
+        st.pan += resp.drag_delta();
+    }
+    if st.zoom <= 1.0 {
+        st.pan = Vec2::ZERO;
+    }
+    let scale = fit * st.zoom;
+    let size = Vec2::new(cw * scale, ch * scale);
+    // Ausschnitt nicht aus dem Bild schieben.
+    let max_pan = ((size - avail.size()) / 2.0).max(Vec2::ZERO);
+    st.pan = st.pan.clamp(-max_pan, max_pan);
+    let img_rect = Rect::from_center_size(avail.center() + st.pan, size);
+    s.preview_full.store(st.zoom > 1.01, std::sync::atomic::Ordering::Relaxed);
+    let p = ui.painter().with_clip_rect(avail);
+    let p = &p;
     p.add(egui::epaint::Shadow { offset: [0, 12], blur: 34, spread: 0, color: Color32::from_black_alpha(140) }.as_shape(img_rect, CornerRadius::same(6)));
     if let Some(t) = &st.preview_tex {
         p.add(egui::epaint::RectShape::filled(img_rect, CornerRadius::same(6), Color32::WHITE).with_texture(t.id(), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))));
@@ -138,7 +167,8 @@ fn preview(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
     };
 
     // Auswahl und Ziehen beginnen.
-    if resp.drag_started() || resp.clicked() {
+    let pan_mode = ui.input(|i| i.key_down(egui::Key::Space)) || resp.dragged_by(egui::PointerButton::Middle);
+    if (resp.drag_started_by(egui::PointerButton::Primary) || resp.clicked()) && !pan_mode {
         if let Some(pos) = resp.interact_pointer_pos() {
             let c = to_canvas(pos);
             let sel = st.selected_item.and_then(|id| items.iter().find(|i| i.id == id));
@@ -162,7 +192,7 @@ fn preview(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
             }
         }
     }
-    if resp.dragged() {
+    if resp.dragged_by(egui::PointerButton::Primary) && !pan_mode {
         if let (Some(d), Some(pos)) = (&st.drag, resp.interact_pointer_pos()) {
             let c = to_canvas(pos);
             let (dx, dy) = (c.x - d.start_canvas.x, c.y - d.start_canvas.y);
@@ -261,6 +291,40 @@ fn preview(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                 remove_item(s, st, id);
             }
         }
+    }
+
+    // Zoom-Leiste unten rechts.
+    let bar = Rect::from_min_size(avail.right_bottom() - Vec2::new(212.0, 40.0), Vec2::new(204.0, 32.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(bar), |ui| {
+        ui.painter().rect_filled(bar, CornerRadius::same(16), glass::glass_fill());
+        glass::rim(ui.painter(), bar, 16);
+        ui.horizontal_centered(|ui| {
+            ui.add_space(4.0);
+            if glass::icon_button(ui, Icon::Minus, false, glass::accent(), "Herauszoomen (Strg + Mausrad)").clicked() {
+                st.zoom = (st.zoom / 1.5).max(1.0);
+            }
+            let label = format!("{:.0} %", st.zoom * 100.0);
+            if ui.add_sized([62.0, 22.0], egui::Button::new(RichText::new(label).size(12.0)).frame(false)).on_hover_text("Ganze Vorschau (Strg+0)").clicked() {
+                st.zoom = 1.0;
+                st.pan = Vec2::ZERO;
+            }
+            if glass::icon_button(ui, Icon::Plus, false, glass::accent(), "Hineinzoomen (Strg + Mausrad)").clicked() {
+                st.zoom = (st.zoom * 1.5).min(12.0);
+            }
+            if glass::text_round_button(ui, "1:1", false, glass::accent(), "Pixelgenau (100 % der Ausgabe)").clicked() {
+                st.zoom = (1.0 / fit).max(1.0);
+            }
+        });
+    });
+    if st.zoom > 1.01 {
+        let g = ui.painter().layout_no_wrap("Zoom nur für dich – Zuschauer sehen das ganze Bild".into(), FontId::proportional(11.5), glass::text());
+        let r = Rect::from_min_size(avail.left_bottom() + Vec2::new(8.0, -38.0), g.size() + Vec2::new(20.0, 12.0));
+        ui.painter().rect_filled(r, CornerRadius::same(12), glass::glass_fill());
+        glass::rim(ui.painter(), r, 12);
+        ui.painter().galley(r.min + Vec2::new(10.0, 6.0), g, glass::text());
+    }
+    if panning || ui.input(|i| i.key_down(egui::Key::Space)) && resp.hovered() {
+        ui.ctx().set_cursor_icon(if panning { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
     }
 
     resp.context_menu(|ui| {
@@ -1131,15 +1195,33 @@ fn controls(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
     ui.add_space(8.0);
     let mut p = s.project.write();
     let mut t = p.settings.transition_ms as f32;
+    let mut kind = p.settings.transition_kind;
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Überblenden").color(glass::dim()));
-        if ui.add(egui::Slider::new(&mut t, 0.0..=1500.0).suffix(" ms").step_by(50.0)).changed() {
-            p.settings.transition_ms = t as u32;
-            s.touch();
-        }
+        ui.label(RichText::new("Übergang").color(glass::dim()));
+        egui::ComboBox::from_id_salt("trans-kind").selected_text(kind.label()).width(110.0).show_ui(ui, |ui| {
+            for k in crate::model::TransitionKind::ALL {
+                ui.selectable_value(&mut kind, k, k.label());
+            }
+        });
     });
+    if kind != crate::model::TransitionKind::Cut {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(60.0);
+            ui.add(egui::Slider::new(&mut t, 0.0..=1500.0).suffix(" ms").step_by(50.0));
+        });
+    }
+    if kind != p.settings.transition_kind || t as u32 != p.settings.transition_ms {
+        p.settings.transition_kind = kind;
+        p.settings.transition_ms = t as u32;
+        s.touch();
+    }
     drop(p);
-    ui.label(RichText::new("F9 Aufnahme · F10 Stream · Strg+1–9 Szene").size(10.5).color(glass::dim()));
+    if glass::button(ui, &st.tex, "ON AIR öffnen", None, false, ui.available_width()).on_hover_text("Strg+O").clicked() {
+        st.on_air_window = true;
+    }
+    if ui.link(RichText::new("F9 Aufnahme · F10 Stream · F1 alle Tastenkürzel").size(10.5).color(glass::dim())).clicked() {
+        st.show_keys = true;
+    }
 }
 
 fn stats(ui: &mut Ui, s: &Arc<Shared>) {

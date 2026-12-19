@@ -37,7 +37,32 @@ Schlichtes Liquid-Glass-Design, standardmäßig schwarz, umschaltbar auf hell.
 - **Sparsam:** Quellen von Szenen, die nicht laufen, werden angehalten. Der belegte Arbeitsspeicher steht
   oben rechts.
 
-Tastenkürzel: F9 Aufnahme, F10 Stream, Strg+1 bis 9 Szene wechseln.
+- **ON AIR:** Regie-Ansicht nur zum Schalten, als Reiter oder eigenes Fenster (Strg+O, F11 Vollbild,
+  z. B. auf einem zweiten Bildschirm). Links die Vorschau, rechts das Programm, das gerade gesendet
+  wird, darunter alle Szenen als Kacheln. Klick legt eine Szene in die Vorschau, Leertaste schaltet sie
+  mit Schnitt, Überblenden, Schieben oder Wischen live. Doppelklick oder „Direkt schalten“ schaltet sofort.
+- **Zoom in der Vorschau:** Strg + Mausrad, Verschieben mit der mittleren Maustaste oder Leertaste + Ziehen.
+  Nur für dich, Aufnahme und Zuschauer sehen weiter das ganze Bild.
+- **Einführung** beim Start, mit „Ich weiß, was ich tue“ zum Überspringen und „Nicht mehr anzeigen“.
+  Wieder aufrufbar unter Hilfe → Einführung.
+- **Rückgängig und Wiederholen** (Strg+Z, Strg+Y) für Szenen und Quellen.
+
+### Tastenkürzel (angelehnt an OBS, F1 zeigt alle)
+
+| Kürzel | Wirkung |
+|---|---|
+| F9 / F10 | Aufnahme / Stream starten und beenden |
+| Strg+1 … 9 | Szene sofort live schalten |
+| 1 … 9, Leertaste | Szene in die Vorschau legen, Übergang ausführen (ON AIR) |
+| Strg+M | Erstes Mikrofon stumm |
+| Strg+Umschalt+S | Bildschirmfoto der Ausgabe |
+| Strg+C / V / D | Quelle kopieren / einfügen / duplizieren |
+| Strg+F / S / R / E | Anpassen / Strecken / Zurücksetzen / Eigenschaften |
+| Strg+Z / Y | Rückgängig / Wiederholen |
+| Strg+O, F11 | ON-AIR-Fenster, Vollbild |
+| Strg+0 | Zoom zurücksetzen |
+
+![ON AIR](docs/on-air.png)
 
 ![Effekte](docs/effekte.png)
 

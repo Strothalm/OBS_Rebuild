@@ -237,6 +237,27 @@ pub struct Track {
 
 // ---------------------------------------------------------------- Einstellungen
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Copy, Default)]
+pub enum TransitionKind {
+    Cut,
+    #[default]
+    Fade,
+    Slide,
+    Wipe,
+}
+
+impl TransitionKind {
+    pub const ALL: [TransitionKind; 4] = [TransitionKind::Cut, TransitionKind::Fade, TransitionKind::Slide, TransitionKind::Wipe];
+    pub fn label(&self) -> &'static str {
+        match self {
+            TransitionKind::Cut => "Schnitt",
+            TransitionKind::Fade => "Überblenden",
+            TransitionKind::Slide => "Schieben",
+            TransitionKind::Wipe => "Wischen",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Copy)]
 pub enum Codec {
     H264,
@@ -265,6 +286,11 @@ pub struct Settings {
     pub transition_ms: u32,
     /// Quellen von Szenen, die gerade nicht laufen, werden angehalten (spart RAM und CPU).
     pub suspend_hidden: bool,
+    #[serde(default)]
+    pub transition_kind: TransitionKind,
+    /// Tutorial beim Start nicht mehr zeigen.
+    #[serde(default)]
+    pub hide_tutorial: bool,
     /// Weitere Stream-Ziele, eine vollständige Adresse pro Zeile (Multistream).
     #[serde(default)]
     pub extra_streams: String,
@@ -294,6 +320,8 @@ impl Default for Settings {
             suspend_hidden: true,
             light: false,
             extra_streams: String::new(),
+            transition_kind: TransitionKind::Fade,
+            hide_tutorial: false,
         }
     }
 }
