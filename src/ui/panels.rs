@@ -96,6 +96,7 @@ impl TabViewer for Viewer<'_> {
             Tab::OnAir => super::on_air::show(ui, self.s, self.st),
             Tab::Transitions => transitions(ui, self.s, self.st),
             Tab::Superquelle => super::broadcast::panel(ui, self.s, self.st),
+            Tab::Media => media_dock(ui, self.s, self.st),
         }
     }
 }
@@ -204,10 +205,12 @@ fn preview(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
     // --- Auswahl und Ziehen beginnen
     let pan_mode = space || resp.dragged_by(egui::PointerButton::Middle);
     let ctrl = ui.input(|i| i.modifiers.command);
+    let preview_locked = s.project.read().settings.general.preview_locked;
     if (resp.drag_started_by(egui::PointerButton::Primary) || resp.clicked()) && !pan_mode {
         if let Some(pos) = resp.interact_pointer_pos() {
             let c = to_canvas(pos);
-            let mut started = false;
+            // Gesperrte Vorschau: nur auswählen, nicht ziehen.
+            let mut started = preview_locked;
             // Ziehen an einer Ecke der ausgewählten Quelle = Größe ändern.
             if let Some(item) = st.selected_item.and_then(|id| items.iter().find(|i| i.id == id)) {
                 if !scene.item_locked(item) {
@@ -217,7 +220,7 @@ fn preview(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                     }
                 }
             }
-            if !started {
+            if !started || preview_locked {
                 let hit = hit_at(c);
                 match hit {
                     // Klick auf eine Quelle in einer Gruppe wählt die Gruppe (mit Strg die Quelle selbst).
@@ -226,7 +229,7 @@ fn preview(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                         st.selected_group = Some(gid);
                         st.selected_item = None;
                         let locked = scene.groups.iter().any(|g| g.id == gid && g.locked);
-                        if !locked && resp.drag_started() {
+                        if !locked && !preview_locked && resp.drag_started() {
                             let members = items.iter().filter(|m| m.group == Some(gid) && !m.locked).map(|m| (m.id, m.x, m.y)).collect();
                             st.drag = Some(Drag { item: i.id, mode: DragMode::Move, start_canvas: c, orig: [i.x, i.y, i.w, i.h], members });
                         }
@@ -234,7 +237,7 @@ fn preview(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                     Some(i) => {
                         st.selected_item = Some(i.id);
                         st.selected_group = None;
-                        if !scene.item_locked(&i) && resp.drag_started() {
+                        if !scene.item_locked(&i) && !preview_locked && resp.drag_started() {
                             st.drag = Some(Drag { item: i.id, mode: DragMode::Move, start_canvas: c, orig: [i.x, i.y, i.w, i.h], members: vec![] });
                         }
                     }
@@ -353,6 +356,25 @@ fn preview(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
     }
     if resp.drag_stopped() {
         st.drag = None;
+    }
+
+    // --- Sichere Bereiche (wie OBS: Aktionsbereich 93 %, Titelbereich 90 %, 4:3-Mitte)
+    if s.project.read().settings.general.safe_areas {
+        let p = ui.painter().with_clip_rect(avail);
+        let st_ = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 90));
+        for f in [0.035f32, 0.05] {
+            let r = Rect::from_min_max(to_screen(cw * f, ch * f), to_screen(cw * (1.0 - f), ch * (1.0 - f)));
+            p.rect_stroke(r, CornerRadius::ZERO, st_, StrokeKind::Middle);
+        }
+        let w43 = ch * 4.0 / 3.0;
+        let x0 = (cw - w43) / 2.0;
+        if x0 > 0.0 {
+            p.line_segment([to_screen(x0, 0.0), to_screen(x0, ch)], st_);
+            p.line_segment([to_screen(x0 + w43, 0.0), to_screen(x0 + w43, ch)], st_);
+        }
+        let c = to_screen(cw / 2.0, ch / 2.0);
+        p.line_segment([c - Vec2::new(8.0, 0.0), c + Vec2::new(8.0, 0.0)], st_);
+        p.line_segment([c - Vec2::new(0.0, 8.0), c + Vec2::new(0.0, 8.0)], st_);
     }
 
     // --- Auswahlrahmen
@@ -739,6 +761,38 @@ fn sources(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
             st.focus_tab = Some(Tab::Properties);
         }
     });
+}
+
+// ---------------------------------------------------------------- Mediensteuerung
+
+/// Alle Medien, Diashows und Countdowns der Live-Szene mit Steuerknöpfen (wie das Dock in OBS).
+fn media_dock(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
+    let list: Vec<(String, SourceKind)> = {
+        let p = s.project.read();
+        let Some(sc) = p.active_scene() else { return };
+        sc.items
+            .iter()
+            .filter(|i| matches!(i.kind, SourceKind::Media(_) | SourceKind::Slideshow(_) | SourceKind::Clock(_)))
+            .map(|i| (i.name.clone(), i.kind.clone()))
+            .collect()
+    };
+    if list.is_empty() {
+        ui.label(RichText::new("In der Live-Szene gibt es keine Medienquelle, Diashow oder Uhr.").color(glass::dim()));
+        return;
+    }
+    let _ = st;
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        for (name, kind) in list {
+            let Some(uid) = kind.uid() else { continue };
+            ui.horizontal(|ui| {
+                icons::show(ui, icons::for_kind(&kind), 14.0, glass::accent());
+                ui.label(RichText::new(name).strong());
+            });
+            super::source_props::media_controls(ui, uid, &kind);
+            ui.separator();
+        }
+    });
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
 }
 
 // ---------------------------------------------------------------- Eigenschaften
@@ -1372,11 +1426,11 @@ fn eq_curve(ui: &mut Ui, eq: &crate::model::Eq3, enabled: bool) {
 // ---------------------------------------------------------------- Steuerung
 
 fn controls(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
-    let (rec, live, rs, ss) = {
+    let (rec, live, rs, ss, paused, replay) = {
         let o = s.outputs.lock();
         let r = o.rec_status.lock().clone();
         let st = o.stream_status.lock().clone();
-        (o.rec.is_some(), o.stream.is_some(), r, st)
+        (o.rec.is_some(), o.stream.is_some(), r, st, o.rec_paused, o.replay.is_some())
     };
     let w = ui.available_width();
     ui.vertical_centered_justified(|ui| {
@@ -1386,7 +1440,10 @@ fn controls(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
         if let Some(e) = &rs.error {
             ui.label(RichText::new(e).size(11.0).color(glass::WARN));
         } else if rec {
-            ui.label(RichText::new(&rs.target).size(10.5).color(glass::dim()));
+            ui.label(RichText::new(if paused { format!("PAUSIERT · {}", rs.target) } else { rs.target.clone() }).size(10.5).color(if paused { glass::WARN } else { glass::dim() }));
+        }
+        if rec && glass::button(ui, &st.tex, if paused { "▶  Aufnahme fortsetzen" } else { "❚❚  Aufnahme pausieren" }, None, paused, w).clicked() {
+            super::actions::toggle_pause(s, st);
         }
         ui.add_space(4.0);
         if glass::button(ui, &st.tex, if live { "■  Stream beenden" } else { "◉  Stream starten" }, Some(glass::LIVE), live, w).clicked() {
@@ -1397,6 +1454,23 @@ fn controls(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
         } else if live {
             ui.label(RichText::new(format!("{} · {:.0} kbit/s", ss.target, ss.kbps)).size(10.5).color(glass::dim()));
         }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let half = (w - ui.spacing().item_spacing.x) / 2.0;
+            if glass::button(ui, &st.tex, if replay { "Puffer stoppen" } else { "Wiederholungspuffer" }, None, replay, half).on_hover_text("Hält die letzten Sekunden bereit (Einstellungen → Ausgabe). Mit „Speichern“ bzw. F8 als Datei sichern.").clicked() {
+                let set = s.project.read().settings.clone();
+                let mut o = s.outputs.lock();
+                if replay {
+                    crate::output::stop_replay(&mut o);
+                } else if let Err(e) = crate::output::start_replay(&mut o, &set) {
+                    drop(o);
+                    st.toast(e, true);
+                }
+            }
+            if glass::button(ui, &st.tex, "Speichern", Some(glass::accent()), false, half).clicked() {
+                super::actions::save_replay(s, st);
+            }
+        });
         ui.add_space(4.0);
         if glass::button(ui, &st.tex, "Einstellungen", None, false, w).clicked() {
             st.settings = Some(s.project.read().settings.clone());
@@ -1656,6 +1730,11 @@ fn transitions(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                             direction: Direction::Left,
                             color: [0, 0, 0],
                             softness: 0.15,
+                            luma: Default::default(),
+                            luma_image: String::new(),
+                            invert: false,
+                            stinger: String::new(),
+                            stinger_point_ms: 0,
                         });
                         st.selected_transition_edit = Some(id);
                         ui.close();
@@ -1696,10 +1775,56 @@ fn transitions(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
             ui.end_row();
             if t.kind != TransitionKind::Cut {
                 ui.label("Dauer");
-                ui.add(egui::DragValue::new(&mut t.duration_ms).range(50..=5000).speed(10).suffix(" ms"));
+                ui.add(egui::DragValue::new(&mut t.duration_ms).range(50..=15000).speed(10).suffix(" ms"));
                 ui.end_row();
             }
-            if matches!(t.kind, TransitionKind::Slide | TransitionKind::Swipe | TransitionKind::Wipe) {
+            if t.kind == TransitionKind::Stinger {
+                ui.label("Video");
+                ui.horizontal(|ui| {
+                    if ui.button("Wählen …").clicked() {
+                        if let Some(f) = rfd::FileDialog::new().add_filter("Video", &["webm", "mov", "mp4", "mkv", "avi", "gif"]).pick_file() {
+                            t.stinger = f.to_string_lossy().to_string();
+                            // Dauer = Länge des Videos; Schnittpunkt zunächst in der Mitte.
+                            if let Some(d) = crate::sources::media::duration_of(&t.stinger) {
+                                t.duration_ms = (d * 1000.0) as u32;
+                                t.stinger_point_ms = t.duration_ms / 2;
+                            }
+                        }
+                    }
+                    ui.add(egui::Label::new(RichText::new(std::path::Path::new(&t.stinger).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()).size(11.0)).truncate());
+                });
+                ui.end_row();
+                ui.label("Schnittpunkt");
+                ui.add(egui::DragValue::new(&mut t.stinger_point_ms).range(0..=t.duration_ms).speed(10).suffix(" ms"));
+                ui.end_row();
+            }
+            if t.kind == TransitionKind::LumaWipe {
+                ui.label("Muster");
+                egui::ComboBox::from_id_salt("trans-luma").selected_text(t.luma.label()).show_ui(ui, |ui| {
+                    for l in crate::model::LumaPattern::ALL {
+                        ui.selectable_value(&mut t.luma, l, l.label());
+                    }
+                });
+                ui.end_row();
+                if t.luma == crate::model::LumaPattern::Image {
+                    ui.label("Bild");
+                    if ui.button(if t.luma_image.is_empty() { "Graustufenbild wählen …".to_string() } else { std::path::Path::new(&t.luma_image).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default() }).clicked() {
+                        if let Some(f) = rfd::FileDialog::new().add_filter("Bilder", crate::sources::slideshow::IMAGE_EXT).pick_file() {
+                            t.luma_image = f.to_string_lossy().to_string();
+                        }
+                    }
+                    ui.end_row();
+                }
+                ui.label("Umkehren");
+                glass::toggle(ui, &mut t.invert);
+                ui.end_row();
+                ui.label("Weiche Kante");
+                ui.add(egui::Slider::new(&mut t.softness, 0.0..=1.0));
+                ui.end_row();
+            }
+            if matches!(t.kind, TransitionKind::Slide | TransitionKind::Swipe | TransitionKind::Wipe)
+                || (t.kind == TransitionKind::LumaWipe && t.luma == crate::model::LumaPattern::Linear)
+            {
                 ui.label("Richtung");
                 egui::ComboBox::from_id_salt("trans-dir").selected_text(t.direction.label()).show_ui(ui, |ui| {
                     for d in Direction::ALL {
@@ -1723,6 +1848,15 @@ fn transitions(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
         let tid = t.id;
         if tid != current && glass::button(ui, &st.tex, "Als aktuellen Übergang verwenden", Some(glass::accent()), false, 0.0).clicked() {
             current = tid;
+        }
+        match t.kind {
+            TransitionKind::Stinger => {
+                ui.label(RichText::new("Stinger: ein kurzes Video (am besten WebM oder MOV mit Transparenz) läuft über das Bild. Am Schnittpunkt ist das Video deckend – dort wird umgeschaltet.").size(10.5).color(glass::dim()));
+            }
+            TransitionKind::Move => {
+                ui.label(RichText::new("Verschieben: Quellen, die in beiden Szenen vorkommen, gleiten an ihre neue Position und Größe. Andere blenden ein bzw. aus.").size(10.5).color(glass::dim()));
+            }
+            _ => {}
         }
         ui.label(RichText::new("Pro Szene lässt sich ein eigener Übergang festlegen: Rechtsklick auf die Szene → „Übergang für diese Szene“.").size(10.5).color(glass::dim()));
     });

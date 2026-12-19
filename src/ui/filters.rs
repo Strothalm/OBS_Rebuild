@@ -152,8 +152,108 @@ pub fn show(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
                             ui.add(egui::Slider::new(amount, 0.0..=1.5).step_by(0.01));
                             ui.end_row();
                         }
+                        FilterKind::ColorKey { color, similarity, smoothness } => {
+                            ui.label("Schlüsselfarbe");
+                            ui.horizontal(|ui| {
+                                for (name, c) in [("Grün", [0u8, 255, 0]), ("Blau", [0, 0, 255]), ("Schwarz", [0, 0, 0]), ("Weiß", [255, 255, 255])] {
+                                    if ui.selectable_label(*color == c, name).clicked() {
+                                        *color = c;
+                                    }
+                                }
+                                ui.color_edit_button_srgb(color);
+                            });
+                            ui.end_row();
+                            ui.label("Ähnlichkeit");
+                            ui.add(egui::Slider::new(similarity, 0.01..=1.0).step_by(0.01));
+                            ui.end_row();
+                            ui.label("Glättung");
+                            ui.add(egui::Slider::new(smoothness, 0.0..=1.0).step_by(0.01));
+                            ui.end_row();
+                        }
+                        FilterKind::LumaKey { min, max, smooth_min, smooth_max } => {
+                            ui.label("Helligkeit min.");
+                            ui.add(egui::Slider::new(min, 0.0..=1.0).step_by(0.01));
+                            ui.end_row();
+                            ui.label("Weichheit unten");
+                            ui.add(egui::Slider::new(smooth_min, 0.0..=1.0).step_by(0.01));
+                            ui.end_row();
+                            ui.label("Helligkeit max.");
+                            ui.add(egui::Slider::new(max, 0.0..=1.0).step_by(0.01));
+                            ui.end_row();
+                            ui.label("Weichheit oben");
+                            ui.add(egui::Slider::new(smooth_max, 0.0..=1.0).step_by(0.01));
+                            ui.end_row();
+                        }
+                        FilterKind::ImageMask { path, mode, color, opacity } => {
+                            ui.label("Art");
+                            egui::ComboBox::from_id_salt("mask-mode").selected_text(mode.label()).show_ui(ui, |ui| {
+                                for m in crate::model::MaskMode::ALL {
+                                    ui.selectable_value(mode, m, m.label());
+                                }
+                            });
+                            ui.end_row();
+                            ui.label("Bild");
+                            ui.horizontal(|ui| {
+                                if ui.button("Wählen …").clicked() {
+                                    if let Some(f) = rfd::FileDialog::new().add_filter("Bilder", crate::sources::slideshow::IMAGE_EXT).pick_file() {
+                                        *path = f.to_string_lossy().to_string();
+                                    }
+                                }
+                                ui.add(egui::Label::new(RichText::new(std::path::Path::new(path.as_str()).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()).size(11.0)).truncate());
+                            });
+                            ui.end_row();
+                            if matches!(mode, crate::model::MaskMode::Multiply | crate::model::MaskMode::Add | crate::model::MaskMode::Subtract) {
+                                ui.label("Farbe");
+                                ui.color_edit_button_srgb(color);
+                                ui.end_row();
+                            }
+                            ui.label("Deckkraft");
+                            ui.add(egui::Slider::new(opacity, 0.0..=1.0).step_by(0.01));
+                            ui.end_row();
+                        }
+                        FilterKind::Lut { path, amount } => {
+                            ui.label("Datei");
+                            ui.horizontal(|ui| {
+                                if ui.button("Wählen …").clicked() {
+                                    if let Some(f) = rfd::FileDialog::new().add_filter("LUT", &["cube", "png"]).pick_file() {
+                                        *path = f.to_string_lossy().to_string();
+                                    }
+                                }
+                                ui.add(egui::Label::new(RichText::new(std::path::Path::new(path.as_str()).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()).size(11.0)).truncate());
+                            });
+                            ui.end_row();
+                            ui.label("Stärke");
+                            ui.add(egui::Slider::new(amount, 0.0..=1.0).step_by(0.01));
+                            ui.end_row();
+                        }
+                        FilterKind::Scroll { speed_x, speed_y } => {
+                            ui.label("Waagerecht");
+                            ui.add(egui::Slider::new(speed_x, -500.0..=500.0).suffix(" px/s"));
+                            ui.end_row();
+                            ui.label("Senkrecht");
+                            ui.add(egui::Slider::new(speed_y, -500.0..=500.0).suffix(" px/s"));
+                            ui.end_row();
+                        }
+                        FilterKind::Crop { left, top, right, bottom } => {
+                            for (l, v) in [("Links", left), ("Oben", top), ("Rechts", right), ("Unten", bottom)] {
+                                ui.label(l);
+                                ui.add(egui::DragValue::new(v).range(0..=8000).suffix(" px"));
+                                ui.end_row();
+                            }
+                        }
+                        FilterKind::RenderDelay { ms } => {
+                            ui.label("Verzögerung");
+                            ui.add(egui::Slider::new(ms, 0..=500).suffix(" ms"));
+                            ui.end_row();
+                        }
                     });
                     ui.add_space(8.0);
+                    if let FilterKind::RenderDelay { .. } = f.kind {
+                        ui.label(RichText::new("Verzögert das Bild, z. B. wenn der Ton schneller ist als die Kamera. Höchstens 500 ms; braucht etwas Arbeitsspeicher.").size(11.0).color(glass::dim()));
+                    }
+                    if let FilterKind::Lut { .. } = f.kind {
+                        ui.label(RichText::new(".cube-Dateien (z. B. aus DaVinci Resolve) oder OBS-PNG-LUTs (512×512).").size(11.0).color(glass::dim()));
+                    }
                     if let FilterKind::ChromaKey { .. } = f.kind {
                         ui.label(RichText::new("Tipp: gleichmäßig ausleuchten und kein Grün tragen. Erst „Ähnlichkeit“ erhöhen, bis der Hintergrund weg ist, dann mit „Glättung“ die Kanten weich machen.").size(11.0).color(glass::dim()));
                     }

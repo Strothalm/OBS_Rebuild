@@ -58,6 +58,33 @@ impl Outputs {
             s.video(rgba, w, h, ts);
         }
     }
+    /// Ton mit getrennten Aufnahmespuren: `tracks[k]` ist die Mischung für Spur k+1.
+    pub fn push_audio_tracks(&mut self, master: &[f32], tracks: &[Vec<f32>], rec_sel: &[usize]) {
+        if let Some(s) = self.rec.as_mut().filter(|_| !self.rec_paused) {
+            if rec_sel.len() <= 1 {
+                s.audio(tracks.get(rec_sel.first().copied().unwrap_or(0)).map(|v| v.as_slice()).unwrap_or(master));
+            } else {
+                // Spuren verschachteln: L1 R1 L2 R2 … je Abtastpunkt.
+                let frames = master.len() / 2;
+                let mut inter = Vec::with_capacity(frames * 2 * rec_sel.len());
+                for f in 0..frames {
+                    for &k in rec_sel {
+                        let t = tracks.get(k).map(|v| v.as_slice()).unwrap_or(master);
+                        inter.push(t.get(2 * f).copied().unwrap_or(0.0));
+                        inter.push(t.get(2 * f + 1).copied().unwrap_or(0.0));
+                    }
+                }
+                s.audio(&inter);
+            }
+        }
+        if let Some(s) = self.stream.as_mut() {
+            s.audio(master);
+        }
+        if let Some(s) = self.replay.as_mut() {
+            s.audio(master);
+        }
+    }
+
     pub fn push_audio(&mut self, pcm: &[f32]) {
         if let Some(s) = self.rec.as_mut().filter(|_| !self.rec_paused) {
             s.audio(pcm);
@@ -90,6 +117,12 @@ impl Outputs {
             self.rec_paused = false;
         }
     }
+}
+
+/// Ausgewählte Aufnahmespuren (0-basiert), mindestens Spur 1.
+pub fn rec_track_list(s: &Settings) -> Vec<usize> {
+    let v: Vec<usize> = (0..6).filter(|i| s.out.rec_tracks & (1 << i) != 0).collect();
+    if v.is_empty() { vec![0] } else { v }
 }
 
 /// Länge eines Teils im Wiederholungspuffer (Sekunden).
@@ -225,9 +258,11 @@ pub fn start_recording(out: &mut Outputs, s: &Settings, scene: &str) -> Result<S
         p
     };
     let status: StatusRef = Arc::new(Mutex::new(SinkStatus::default()));
+    let multi = rec_track_list(s).len() > 1;
     let sink: Box<dyn Sink> = match s.out.rec_encoder {
+        // Der Windows-Encoder kann nur eine Tonspur: bei mehreren Spuren ffmpeg nehmen.
         #[cfg(windows)]
-        Encoder::MediaFoundation => Box::new(win_rec::WinRecorder::start(s, unique("mp4"), status.clone())?),
+        Encoder::MediaFoundation if !multi => Box::new(win_rec::WinRecorder::start(s, unique("mp4"), status.clone())?),
         _ => {
             let path = unique(s.out.rec_format.ext());
             Box::new(FfmpegSink::start(s, Target::File(path), status.clone(), Profile::recording(s))?)
@@ -427,6 +462,8 @@ pub struct Profile {
     pub with_audio: bool,
     /// Eigene Bildgröße (z. B. Sicherungsaufnahme eines einzelnen Signals).
     pub size: Option<(u32, u32)>,
+    /// Anzahl der Tonspuren (je Stereo). Mehr als 1 nur bei Aufnahmen.
+    pub audio_tracks: u32,
 }
 
 impl Profile {
@@ -444,6 +481,7 @@ impl Profile {
             with_video: true,
             with_audio: true,
             size: None,
+            audio_tracks: 1,
         }
     }
     pub fn recording(s: &Settings) -> Self {
@@ -459,6 +497,7 @@ impl Profile {
             with_video: true,
             with_audio: true,
             size: None,
+            audio_tracks: rec_track_list(s).len() as u32,
         }
     }
 
@@ -562,10 +601,13 @@ impl FfmpegSink {
         let sv = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
         let mut args = sv(&["-hide_banner", "-loglevel", "warning", "-stats", "-y"]);
         if profile.with_video {
-            args.extend(sv(&["-thread_queue_size", "64", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &size, "-r", &fps, "-i", "pipe:0"]));
+            // Format ist bekannt: nicht erst sekundenlang analysieren (sonst Versatz und Verzögerung).
+            args.extend(sv(&["-probesize", "32", "-analyzeduration", "0", "-thread_queue_size", "64", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &size, "-r", &fps, "-i", "pipe:0"]));
         }
+        let ntracks = profile.audio_tracks.clamp(1, 6);
         if profile.with_audio {
-            args.extend(sv(&["-thread_queue_size", "1024", "-f", "f32le", "-ar", "48000", "-ac", "2", "-i"]));
+            let ch = (2 * ntracks).to_string();
+            args.extend(sv(&["-probesize", "32", "-analyzeduration", "0", "-thread_queue_size", "1024", "-f", "f32le", "-ar", "48000", "-ac", &ch, "-i"]));
             args.push(format!("tcp://127.0.0.1:{port}?listen=1"));
         }
         let audio_index = if profile.with_video { "1:a" } else { "0:a" };
@@ -575,7 +617,24 @@ impl FfmpegSink {
         }
         if profile.with_audio {
             let ab = format!("{}k", profile.audio_kbps.clamp(64, 320));
-            args.extend(sv(&["-map", audio_index, "-c:a", "aac", "-b:a", &ab, "-ar", "48000"]));
+            if ntracks > 1 {
+                // Mehrere Stereo-Spuren kommen verschachtelt an: aufteilen, je eine Tonspur in der Datei.
+                let src = format!("[{audio_index}]");
+                let mut graph = format!("{src}asplit={ntracks}");
+                for k in 0..ntracks {
+                    graph.push_str(&format!("[s{k}]"));
+                }
+                for k in 0..ntracks {
+                    graph.push_str(&format!(";[s{k}]pan=stereo|c0=c{}|c1=c{}[t{k}]", 2 * k, 2 * k + 1));
+                }
+                args.extend(sv(&["-filter_complex", &graph]));
+                for k in 0..ntracks {
+                    args.extend(sv(&["-map", &format!("[t{k}]")]));
+                }
+                args.extend(sv(&["-c:a", "aac", "-b:a", &ab, "-ar", "48000"]));
+            } else {
+                args.extend(sv(&["-map", audio_index, "-c:a", "aac", "-b:a", &ab, "-ar", "48000"]));
+            }
         }
         let split = s.safety.split_minutes;
         let delay = if matches!(target, Target::Stream(_)) { s.out.stream_delay_sec.min(120) } else { 0 };
@@ -616,7 +675,8 @@ impl FfmpegSink {
                 if profile.with_video {
                     args.extend(sv(&["-force_key_frames", &format!("expr:gte(t,n_forced*{seg})")]));
                 }
-                args.extend(sv(&["-f", "segment", "-segment_time", &seg, "-segment_wrap", &wrap.to_string(), "-segment_format", "mpegts"]));
+                // Sofort schreiben: sonst hält ffmpeg Sekunden zurück und der Puffer ist leer.
+                args.extend(sv(&["-max_interleave_delta", "0", "-f", "segment", "-segment_time", &seg, "-segment_wrap", &wrap.to_string(), "-segment_format", "mpegts", "-segment_format_options", "flush_packets=1"]));
                 args.push(dir.join("replay%03d.ts").to_string_lossy().to_string());
                 "Wiederholungspuffer".to_string()
             }
@@ -649,6 +709,9 @@ impl FfmpegSink {
             }
         };
 
+        if std::env::var("MLGRT_DEBUG").is_ok() {
+            eprintln!("[mlgrt] ffmpeg {}", args.join(" "));
+        }
         let mut cmd = Command::new(&ffmpeg);
         cmd.args(&args).stdin(Stdio::piped()).stdout(if delay > 0 { Stdio::piped() } else { Stdio::null() }).stderr(Stdio::piped());
         no_window(&mut cmd);
@@ -770,6 +833,7 @@ impl FfmpegSink {
             });
         }
         let st = status.clone();
+        let dbg = std::env::var("MLGRT_DEBUG").is_ok();
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             let mut line = String::new();
@@ -780,6 +844,9 @@ impl FfmpegSink {
                 }
                 for &b in &buf[..n] {
                     if b == b'\r' || b == b'\n' {
+                        if dbg && !line.trim().is_empty() {
+                            eprintln!("[ffmpeg] {line}");
+                        }
                         if let Some(i) = line.find("bitrate=") {
                             let v: String = line[i + 8..].trim_start().chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
                             if let Ok(k) = v.parse::<f32>() {
@@ -1098,6 +1165,98 @@ mod ffmpeg_tests {
         let streams = String::from_utf8_lossy(&out.stdout).to_string();
         let _ = std::fs::remove_file(&path);
         assert!(streams.contains("video") && streams.contains("audio"), "Streams: {streams:?}, Fehler: {:?}", status.lock().error);
+    }
+
+    #[test]
+    fn multitrack_recording_has_three_audio_streams() {
+        let Some(mut s) = settings() else { return };
+        s.out.rec_tracks = 0b0000_0111;
+        let path = std::env::temp_dir().join(format!("mlgrt-multi-{}.mkv", std::process::id()));
+        let status: StatusRef = Arc::new(Mutex::new(SinkStatus::default()));
+        let mut out = Outputs::default();
+        out.rec = Some(Box::new(FfmpegSink::start(&s, Target::File(path.clone()), status.clone(), Profile::recording(&s)).unwrap()));
+        let frame = vec![90u8; (s.width * s.height * 4) as usize];
+        let master = vec![0.1f32; 960];
+        let tracks: Vec<Vec<f32>> = (0..6).map(|k| vec![0.05 * k as f32; 960]).collect();
+        let sel = rec_track_list(&s);
+        let t0 = Instant::now();
+        for i in 0..(s.fps * 2) {
+            out.push_video(&frame, s.width, s.height, t0.elapsed());
+            for _ in 0..(100 / s.fps).max(1) {
+                out.push_audio_tracks(&master, &tracks, &sel);
+            }
+            if let Some(d) = Duration::from_secs_f64((i + 1) as f64 / s.fps as f64).checked_sub(t0.elapsed()) {
+                std::thread::sleep(d);
+            }
+        }
+        stop_recording(&mut out);
+        let t = Instant::now();
+        while status.lock().running && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let o = Command::new("ffprobe").args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0"]).arg(&path).output().unwrap();
+        let streams = String::from_utf8_lossy(&o.stdout).to_string();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(streams.matches("audio").count(), 3, "Streams: {streams:?}, Fehler: {:?}", status.lock().error);
+    }
+
+    #[test]
+    fn replay_buffer_saves_recent_seconds() {
+        let Some(mut s) = settings() else { return };
+        let dir = std::env::temp_dir().join(format!("mlgrt-replay-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        s.record_dir = dir.to_string_lossy().to_string();
+        s.out.replay_s = 5;
+        let mut out = Outputs::default();
+        start_replay(&mut out, &s).unwrap();
+        let frame = vec![60u8; (s.width * s.height * 4) as usize];
+        let audio = vec![0.05f32; 960];
+        let t0 = Instant::now();
+        for i in 0..(s.fps * 5) {
+            out.push_video(&frame, s.width, s.height, t0.elapsed());
+            for _ in 0..(100 / s.fps).max(1) {
+                out.push_audio(&audio);
+            }
+            if let Some(d) = Duration::from_secs_f64((i + 1) as f64 / s.fps as f64).checked_sub(t0.elapsed()) {
+                std::thread::sleep(d);
+            }
+        }
+        let msg = save_replay(&mut out, &s).unwrap();
+        assert!(msg.contains("Wiederholung"));
+        // Speichern läuft im Hintergrund.
+        let t = Instant::now();
+        let mp4 = loop {
+            let f = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "mp4"));
+            if let Some(f) = f.filter(|f| std::fs::metadata(f).map(|m| m.len() > 1000).unwrap_or(false)) {
+                std::thread::sleep(Duration::from_millis(500));
+                break f;
+            }
+            assert!(t.elapsed() < Duration::from_secs(15), "keine Wiederholung gespeichert");
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        stop_replay(&mut out);
+        let o = Command::new("ffprobe").args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"]).arg(&mp4).output().unwrap();
+        let dur: f64 = String::from_utf8_lossy(&o.stdout).trim().parse().unwrap_or(0.0);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(dur >= 2.0 && dur <= 8.0, "Dauer {dur}");
+    }
+
+    #[test]
+    fn remux_mkv_to_mp4() {
+        let Some(s) = settings() else { return };
+        let path = std::env::temp_dir().join(format!("mlgrt-remux-{}.mkv", std::process::id()));
+        let status: StatusRef = Arc::new(Mutex::new(SinkStatus::default()));
+        let mut sink = FfmpegSink::start(&s, Target::File(path.clone()), status.clone(), Profile::recording(&s)).unwrap();
+        feed_for(&mut sink, &s, 1);
+        Box::new(sink).stop();
+        let t = Instant::now();
+        while status.lock().running && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let out = remux(&find_ffmpeg(&s).unwrap(), &path).unwrap();
+        assert!(out.exists() && out.extension().unwrap() == "mp4");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&out);
     }
 
     #[test]

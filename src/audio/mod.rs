@@ -269,6 +269,9 @@ fn run(shared: Arc<Shared>) {
     let mut ptt_last: Option<Instant> = None;
     let mut ptm_last: Option<Instant> = None;
     let mut limiter = dsp::Limiter::new();
+    // Aufnahmespuren 1–6 (wie in OBS) mit eigenem Begrenzer.
+    let mut track_mix: Vec<Vec<f32>> = vec![vec![0f32; BLOCK * 2]; 6];
+    let mut track_lim: Vec<dsp::Limiter> = (0..6).map(|_| dsp::Limiter::new()).collect();
     let monitor_ring = Arc::new(Mutex::new(Ring::new(OUT_RATE, OUT_RATE, 150.0)));
     let mut monitor_stream: Option<cpal::Stream> = None;
     let mut master = vec![0f32; BLOCK * 2];
@@ -281,7 +284,13 @@ fn run(shared: Arc<Shared>) {
     let start = Instant::now();
 
     loop {
-        let tracks: Vec<Track> = shared.project.read().tracks.clone();
+        let (tracks, rec_sel): (Vec<Track>, Vec<usize>) = {
+            let p = shared.project.read();
+            (p.tracks.clone(), crate::output::rec_track_list(&p.settings))
+        };
+        for m in track_mix.iter_mut() {
+            m.fill(0.0);
+        }
         let spec_track = shared.audio.lock().spectrum_track;
 
         // Eingänge an die Spurliste anpassen.
@@ -392,6 +401,13 @@ fn run(shared: Arc<Shared>) {
                 for (o, s) in master.iter_mut().zip(buf.iter()) {
                     *o += *s;
                 }
+                for &k in &rec_sel {
+                    if t.rec_tracks & (1 << k) != 0 {
+                        for (o, s) in track_mix[k].iter_mut().zip(buf.iter()) {
+                            *o += *s;
+                        }
+                    }
+                }
             }
             if t.monitor || t.monitor_only {
                 for (o, s) in mon.iter_mut().zip(buf.iter()) {
@@ -419,7 +435,10 @@ fn run(shared: Arc<Shared>) {
             mm.peak[0] = mm.peak[0].max(fr[0].abs());
             mm.peak[1] = mm.peak[1].max(fr[1].abs());
         }
-        shared.outputs.lock().push_audio(&master);
+        for &k in &rec_sel {
+            track_lim[k].process(&mut track_mix[k]);
+        }
+        shared.outputs.lock().push_audio_tracks(&master, &track_mix, &rec_sel);
         if audio_feeds.iter().any(|f| f == crate::feeds::PROGRAM_AUDIO) {
             shared.feeds.push_audio(crate::feeds::PROGRAM_AUDIO, &master);
         }

@@ -515,6 +515,9 @@ pub struct Item {
     /// Zugehörige Gruppe in der Szene.
     #[serde(default)]
     pub group: Option<u64>,
+    /// Freie Drehung in Grad (zusätzlich zu den 90°-Schritten), um die Mitte.
+    #[serde(default)]
+    pub angle: f32,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Default)]
@@ -576,6 +579,48 @@ pub enum FilterKind {
     ChromaKey { color: [u8; 3], similarity: f32, smoothness: f32, spill: f32 },
     Blur { radius: f32 },
     Sharpen { amount: f32 },
+    /// Farb-Key: alles nahe an `color` (RGB-Abstand) wird durchsichtig.
+    ColorKey { color: [u8; 3], similarity: f32, smoothness: f32 },
+    /// Luma-Key: zu helle bzw. zu dunkle Bereiche werden durchsichtig (0..1).
+    LumaKey { min: f32, max: f32, smooth_min: f32, smooth_max: f32 },
+    /// Bildmaske / Überblenden mit einer Bilddatei.
+    ImageMask { path: String, mode: MaskMode, color: [u8; 3], opacity: f32 },
+    /// Farbtabelle anwenden (.cube oder OBS-PNG-LUT), Stärke 0..1.
+    Lut { path: String, amount: f32 },
+    /// Bild laufen lassen (Pixel pro Sekunde), z. B. Laufschrift.
+    Scroll { speed_x: f32, speed_y: f32 },
+    /// Zuschneiden in Pixeln der Quelle (zusätzlich zum Zuschneiden der Quelle).
+    Crop { left: u32, top: u32, right: u32, bottom: u32 },
+    /// Bild verzögern (Millisekunden, höchstens 500), z. B. um zum Ton zu passen.
+    RenderDelay { ms: u32 },
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub enum MaskMode {
+    /// Deckkraft aus dem Alphakanal des Bildes.
+    #[default]
+    AlphaFromAlpha,
+    /// Deckkraft aus der Helligkeit des Bildes (weiß = sichtbar).
+    AlphaFromColor,
+    /// Bild multiplizieren.
+    Multiply,
+    /// Bild addieren.
+    Add,
+    /// Bild abziehen.
+    Subtract,
+}
+
+impl MaskMode {
+    pub const ALL: [MaskMode; 5] = [MaskMode::AlphaFromAlpha, MaskMode::AlphaFromColor, MaskMode::Multiply, MaskMode::Add, MaskMode::Subtract];
+    pub fn label(&self) -> &'static str {
+        match self {
+            MaskMode::AlphaFromAlpha => "Alphamaske (Alphakanal)",
+            MaskMode::AlphaFromColor => "Alphamaske (Helligkeit)",
+            MaskMode::Multiply => "Überblenden: Multiplizieren",
+            MaskMode::Add => "Überblenden: Addieren",
+            MaskMode::Subtract => "Überblenden: Subtrahieren",
+        }
+    }
 }
 
 impl FilterKind {
@@ -585,6 +630,13 @@ impl FilterKind {
             FilterKind::ChromaKey { .. } => "Chroma-Key (Greenscreen)",
             FilterKind::Blur { .. } => "Weichzeichnen",
             FilterKind::Sharpen { .. } => "Schärfen",
+            FilterKind::ColorKey { .. } => "Farb-Key",
+            FilterKind::LumaKey { .. } => "Luma-Key",
+            FilterKind::ImageMask { .. } => "Bildmaske/Überblendung",
+            FilterKind::Lut { .. } => "LUT anwenden",
+            FilterKind::Scroll { .. } => "Scrollen",
+            FilterKind::Crop { .. } => "Zuschneiden",
+            FilterKind::RenderDelay { .. } => "Renderverzögerung",
         }
     }
     pub fn presets() -> Vec<FilterKind> {
@@ -593,6 +645,13 @@ impl FilterKind {
             FilterKind::ChromaKey { color: [0, 255, 0], similarity: 0.4, smoothness: 0.08, spill: 0.1 },
             FilterKind::Blur { radius: 4.0 },
             FilterKind::Sharpen { amount: 0.3 },
+            FilterKind::ColorKey { color: [0, 255, 0], similarity: 0.25, smoothness: 0.08 },
+            FilterKind::LumaKey { min: 0.0, max: 1.0, smooth_min: 0.0, smooth_max: 0.0 },
+            FilterKind::ImageMask { path: String::new(), mode: MaskMode::AlphaFromAlpha, color: [255, 255, 255], opacity: 1.0 },
+            FilterKind::Lut { path: String::new(), amount: 1.0 },
+            FilterKind::Scroll { speed_x: 100.0, speed_y: 0.0 },
+            FilterKind::Crop { left: 0, top: 0, right: 0, bottom: 0 },
+            FilterKind::RenderDelay { ms: 100 },
         ]
     }
 }
@@ -865,6 +924,10 @@ pub struct Track {
     pub ptt_delay_ms: u32,
 }
 
+fn collection_default() -> String {
+    "Standard".into()
+}
+
 fn replay_default() -> u32 {
     20
 }
@@ -912,10 +975,16 @@ pub enum TransitionKind {
     Swipe,
     /// Neues Bild wächst aus der Mitte.
     Zoom,
+    /// Luma-Wischen: ein Graustufenmuster bestimmt, wo das neue Bild zuerst erscheint.
+    LumaWipe,
+    /// Stinger: ein Video (gern mit Transparenz) läuft darüber, am Schnittpunkt wird gewechselt.
+    Stinger,
+    /// Verschieben: gleiche Quellen gleiten von der alten an die neue Position.
+    Move,
 }
 
 impl TransitionKind {
-    pub const ALL: [TransitionKind; 7] = [
+    pub const ALL: [TransitionKind; 10] = [
         TransitionKind::Cut,
         TransitionKind::Fade,
         TransitionKind::FadeToColor,
@@ -923,6 +992,9 @@ impl TransitionKind {
         TransitionKind::Swipe,
         TransitionKind::Wipe,
         TransitionKind::Zoom,
+        TransitionKind::LumaWipe,
+        TransitionKind::Stinger,
+        TransitionKind::Move,
     ];
     pub fn label(&self) -> &'static str {
         match self {
@@ -933,6 +1005,9 @@ impl TransitionKind {
             TransitionKind::FadeToColor => "Farbblende",
             TransitionKind::Swipe => "Darüberschieben",
             TransitionKind::Zoom => "Zoom",
+            TransitionKind::LumaWipe => "Luma-Wischen",
+            TransitionKind::Stinger => "Stinger (Video)",
+            TransitionKind::Move => "Verschieben",
         }
     }
 }
@@ -973,6 +1048,51 @@ pub struct Transition {
     /// Weiche Kante beim Wischen (0..1).
     #[serde(default = "default_softness")]
     pub softness: f32,
+    /// Luma-Wischen: Muster.
+    #[serde(default)]
+    pub luma: LumaPattern,
+    /// Luma-Wischen: eigenes Graustufenbild (bei `LumaPattern::Image`).
+    #[serde(default)]
+    pub luma_image: String,
+    /// Luma-Wischen umkehren.
+    #[serde(default)]
+    pub invert: bool,
+    /// Stinger: Videodatei.
+    #[serde(default)]
+    pub stinger: String,
+    /// Stinger: Schnittpunkt in Millisekunden ab Beginn.
+    #[serde(default)]
+    pub stinger_point_ms: u32,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub enum LumaPattern {
+    #[default]
+    Linear,
+    Radial,
+    Circle,
+    Diamond,
+    Blinds,
+    Checker,
+    Clock,
+    Image,
+}
+
+impl LumaPattern {
+    pub const ALL: [LumaPattern; 8] =
+        [LumaPattern::Linear, LumaPattern::Radial, LumaPattern::Circle, LumaPattern::Diamond, LumaPattern::Blinds, LumaPattern::Checker, LumaPattern::Clock, LumaPattern::Image];
+    pub fn label(&self) -> &'static str {
+        match self {
+            LumaPattern::Linear => "Verlauf (Richtung)",
+            LumaPattern::Radial => "Von der Mitte",
+            LumaPattern::Circle => "Kreis",
+            LumaPattern::Diamond => "Raute",
+            LumaPattern::Blinds => "Jalousie",
+            LumaPattern::Checker => "Schachbrett",
+            LumaPattern::Clock => "Uhrzeiger",
+            LumaPattern::Image => "Eigenes Bild …",
+        }
+    }
 }
 
 fn default_softness() -> f32 {
@@ -988,6 +1108,11 @@ pub fn default_transitions() -> Vec<Transition> {
         direction: Direction::Left,
         color: [0, 0, 0],
         softness: 0.15,
+        luma: LumaPattern::Linear,
+        luma_image: String::new(),
+        invert: false,
+        stinger: String::new(),
+        stinger_point_ms: 0,
     };
     vec![
         t(1, "Schnitt", TransitionKind::Cut, 0),
@@ -1054,6 +1179,9 @@ pub struct Settings {
     /// Wofür dieser Rechner eingesetzt wird. `None` = beim Start fragen.
     #[serde(default)]
     pub role: Option<Role>,
+    /// Name der aktiven Szenensammlung.
+    #[serde(default = "collection_default")]
+    pub collection: String,
     #[serde(default = "yes")]
     pub ask_role: bool,
     #[serde(default)]
@@ -1283,6 +1411,9 @@ pub struct OutputCfg {
     /// Wiederholungspuffer: so viele Sekunden werden beim Speichern gesichert.
     #[serde(default = "replay_default")]
     pub replay_s: u32,
+    /// Aufnahme: welche Audiospuren (1–6) in die Datei kommen, Bit 0 = Spur 1.
+    #[serde(default = "track_mask_default")]
+    pub rec_tracks: u8,
 }
 
 impl Default for OutputCfg {
@@ -1305,6 +1436,7 @@ impl Default for OutputCfg {
             monitor_device: None,
             stream_delay_sec: 0,
             replay_s: 20,
+            rec_tracks: 1,
         }
     }
 }
@@ -1322,6 +1454,12 @@ pub struct GeneralCfg {
     pub snap_edges: bool,
     pub snap_sources: bool,
     pub snap_center: bool,
+    /// Vorschau sperren: Quellen lassen sich dort nicht verschieben (wie in OBS).
+    #[serde(default)]
+    pub preview_locked: bool,
+    /// Sichere Bereiche (Aktions- und Titelbereich) in der Vorschau einblenden.
+    #[serde(default)]
+    pub safe_areas: bool,
 }
 
 impl Default for GeneralCfg {
@@ -1337,6 +1475,8 @@ impl Default for GeneralCfg {
             snap_edges: true,
             snap_sources: true,
             snap_center: true,
+            preview_locked: false,
+            safe_areas: false,
         }
     }
 }
@@ -1449,6 +1589,7 @@ impl Default for Settings {
             hotkeys: crate::hotkeys::defaults(),
             feeds: FeedCfg::default(),
             role: None,
+            collection: collection_default(),
             ask_role: true,
             safety: SafetyCfg::default(),
         }
@@ -1553,6 +1694,7 @@ impl Project {
             hide_fade_ms: 0,
             filters: vec![],
             group: None,
+            angle: 0.0,
         }
     }
 

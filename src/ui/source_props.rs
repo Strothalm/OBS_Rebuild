@@ -526,7 +526,7 @@ pub fn kind_properties(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState, kind: &mu
             });
             ui.label(RichText::new("Benutzt Microsoft Edge im App-Modus. Durchsichtige Hintergründe werden schwarz. Ton der Seite landet im Desktop-Audio. Bleibt das Bild schwarz: „unsichtbar“ ausschalten.").size(10.5).color(glass::dim()));
         }
-        SourceKind::AudioIn { device, .. } | SourceKind::AudioOut { device, .. } => {
+        SourceKind::AudioIn { .. } | SourceKind::AudioOut { .. } => {
             let input = matches!(kind, SourceKind::AudioIn { .. });
             let device = match kind {
                 SourceKind::AudioIn { device, .. } | SourceKind::AudioOut { device, .. } => device,

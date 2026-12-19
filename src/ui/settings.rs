@@ -510,6 +510,27 @@ fn output_page(ui: &mut Ui, set: &mut Settings, us: &mut SettingsUi) {
             });
         }
     });
+    section(ui, "Tonspuren der Aufnahme", |ui| {
+        row(ui, "Spuren", |ui| {
+            for i in 0..6u8 {
+                let mut on = set.out.rec_tracks & (1 << i) != 0;
+                if ui.checkbox(&mut on, format!("{}", i + 1)).changed() {
+                    if on {
+                        set.out.rec_tracks |= 1 << i;
+                    } else {
+                        set.out.rec_tracks &= !(1 << i);
+                    }
+                }
+            }
+        });
+        ui.label(RichText::new("Wie in OBS: Jede Spur im Audio-Mixer (⋯ → Erweiterte Audioeigenschaften) wählt, auf welche Spuren sie kommt. So liegen z. B. Mikrofon und Desktop-Audio im Schnitt getrennt vor. Mehrere Spuren: MKV oder MP4 mit ffmpeg.").size(11.0).color(glass::dim()));
+    });
+    section(ui, "Wiederholungspuffer", |ui| {
+        row(ui, "Maximale Zeit", |ui| {
+            ui.add(egui::DragValue::new(&mut set.out.replay_s).range(5..=21_600).speed(1).suffix(" s"));
+        });
+        ui.label(RichText::new("Starten unter „Steuerung“. Mit F8 (Hotkeys) werden die letzten Sekunden als „Wiederholung …mp4“ im Aufnahmeordner gespeichert – z. B. für ein Tor oder einen besonderen Moment. Nutzt dieselbe Qualität wie die Aufnahme.").size(11.0).color(glass::dim()));
+    });
 }
 
 fn audio(ui: &mut Ui, set: &mut Settings) {

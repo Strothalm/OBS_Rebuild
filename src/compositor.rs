@@ -23,6 +23,9 @@ struct Cache {
     h: u32,
     data: Vec<u8>,
     has_alpha: bool,
+    /// Versatz nach freier Drehung (das Bild ist größer als die Quelle).
+    ox: i32,
+    oy: i32,
 }
 
 pub fn spawn(shared: Arc<Shared>) {
@@ -54,6 +57,9 @@ struct Painter {
     scenes: Vec<Scene>,
     /// Gerade gezeichnete Szenen (gegen Endlosschleifen bei verschachtelten Szenen).
     stack: Vec<u64>,
+    /// Renderverzögerung: zurückgehaltene Bilder je Quelle.
+    delays: HashMap<u64, std::collections::VecDeque<(Instant, Arc<Vec<u8>>, u32, u32, bool)>>,
+    t0: Instant,
 }
 
 impl Painter {
@@ -133,20 +139,25 @@ impl Painter {
                 let (fw, fh) = if item.rotation % 180 == 90 { (frame.h, frame.w) } else { (frame.w, frame.h) };
                 self.fits.push((item.id, fw as f32, fh as f32));
             }
+            let fc = crate::vfx::extra_crop(&item.filters);
             let crop = [
-                (item.crop.left.max(0.0) as u32).min(frame.w - 1),
-                (item.crop.top.max(0.0) as u32).min(frame.h - 1),
-                (item.crop.right.max(0.0) as u32).min(frame.w - 1),
-                (item.crop.bottom.max(0.0) as u32).min(frame.h - 1),
+                ((item.crop.left.max(0.0) as u32) + fc[0]).min(frame.w - 1),
+                ((item.crop.top.max(0.0) as u32) + fc[1]).min(frame.h - 1),
+                ((item.crop.right.max(0.0) as u32) + fc[2]).min(frame.w - 1),
+                ((item.crop.bottom.max(0.0) as u32) + fc[3]).min(frame.h - 1),
             ];
+            // Bewegte Filter (Scrollen) brauchen in jedem Bild ein neues Ergebnis.
+            let anim_t = if crate::vfx::animated(&item.filters) { Some(self.t0.elapsed().as_secs_f32()) } else { None };
             // Alles, was das Ergebnis beeinflusst, steckt im Schlüssel.
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             (frame.seq, w, h, crop, item.rotation, item.flip_h, item.flip_v, item.scale_filter as u8).hash(&mut hasher);
+            anim_t.map(|t| (t * 1000.0) as u64).hash(&mut hasher);
+            ((item.angle * 100.0).round() as i64).hash(&mut hasher);
             serde_json::to_string(&item.filters).unwrap_or_default().hash(&mut hasher);
             let key = hasher.finish();
             let slot_key = item.id ^ ((w as u64) << 40) ^ ((h as u64) << 52);
             self.used.push(slot_key);
-            let entry = self.caches.entry(slot_key).or_insert(Cache { key: 0, w: 0, h: 0, data: vec![], has_alpha: false });
+            let entry = self.caches.entry(slot_key).or_insert(Cache { key: 0, w: 0, h: 0, data: vec![], has_alpha: false, ox: 0, oy: 0 });
             if entry.key != key {
                 // Bei 90°/270° vor dem Drehen in vertauschter Größe skalieren.
                 let (rw, rh) = if item.rotation % 180 == 90 { (h as u32, w as u32) } else { (w as u32, h as u32) };
@@ -172,18 +183,57 @@ impl Painter {
                     crate::vfx::orient(&entry.data, rw, rh, item.rotation, item.flip_h, item.flip_v, &mut self.orient_buf);
                     std::mem::swap(&mut entry.data, &mut self.orient_buf);
                 }
-                if crate::vfx::apply(&item.filters, &mut entry.data, w as u32, h as u32) {
+                if crate::vfx::apply_at(&item.filters, &mut entry.data, w as u32, h as u32, anim_t.unwrap_or(0.0)) {
                     has_alpha = true;
                 }
-                entry.key = key;
-                entry.w = w as u32;
-                entry.h = h as u32;
-                entry.has_alpha = has_alpha;
+                // Freie Drehung: Bild wird größer, Ränder durchsichtig.
+                entry.ox = 0;
+                entry.oy = 0;
+                if item.angle.rem_euclid(360.0).abs() > 0.01 {
+                    let (nw, nh) = crate::vfx::rotate_free(&entry.data, w as u32, h as u32, item.angle, &mut self.orient_buf);
+                    std::mem::swap(&mut entry.data, &mut self.orient_buf);
+                    entry.ox = (nw as i32 - w) / 2;
+                    entry.oy = (nh as i32 - h) / 2;
+                    entry.key = key;
+                    entry.w = nw;
+                    entry.h = nh;
+                    entry.has_alpha = true;
+                } else {
+                    entry.key = key;
+                    entry.w = w as u32;
+                    entry.h = h as u32;
+                    entry.has_alpha = has_alpha;
+                }
+                let (ew, eh, ea) = (entry.w, entry.h, entry.has_alpha);
+                let delay = crate::vfx::delay_ms(&item.filters);
+                if delay > 0 {
+                    let q = self.delays.entry(slot_key).or_default();
+                    q.push_back((now, Arc::new(entry.data.clone()), ew, eh, ea));
+                    while q.len() > 64 {
+                        q.pop_front();
+                    }
+                }
             } else {
                 drop(guard);
             }
+            let delay = crate::vfx::delay_ms(&item.filters);
+            if delay > 0 {
+                // Renderverzögerung: das Bild von vor `delay` ms zeigen.
+                let q = self.delays.entry(slot_key).or_default();
+                let due = now - Duration::from_millis(delay as u64);
+                while q.len() > 1 && q.get(1).is_some_and(|f| f.0 <= due) {
+                    q.pop_front();
+                }
+                let (ox, oy) = self.caches.get(&slot_key).map(|e| (e.ox, e.oy)).unwrap_or((0, 0));
+                if let Some((t, d, fw, fh, a)) = q.front().cloned() {
+                    if t <= due && d.len() == (fw * fh * 4) as usize {
+                        blit(canvas, cw, ch, &d, fw, fh, x - ox, y - oy, item.opacity * fade, a, item.blend);
+                    }
+                }
+                continue;
+            }
             let e = &self.caches[&slot_key];
-            blit(canvas, cw, ch, &e.data, e.w, e.h, x, y, item.opacity * fade, e.has_alpha, item.blend);
+            blit(canvas, cw, ch, &e.data, e.w, e.h, x - e.ox, y - e.oy, item.opacity * fade, e.has_alpha, item.blend);
         }
         self.stack.pop();
     }
@@ -228,6 +278,8 @@ fn run(shared: Arc<Shared>) {
         orient_buf: vec![],
         scenes: vec![],
         stack: vec![],
+        delays: HashMap::new(),
+        t0: Instant::now(),
     };
     let mut canvas: Vec<u8> = Vec::new();
     let mut frozen: Vec<u8> = Vec::new();
@@ -246,6 +298,9 @@ fn run(shared: Arc<Shared>) {
     let mut render_acc = 0.0f32;
     let mut ffmpeg_checked: Option<(String, Instant)> = None;
     let mut mv_index = 0usize;
+    let mut stinger: Option<Stinger> = None;
+    let mut move_from: Option<Scene> = None;
+    let mut last_scene_obj: Option<Scene> = None;
     let mut mv_canvas: Vec<u8> = Vec::new();
 
     loop {
@@ -311,21 +366,35 @@ fn run(shared: Arc<Shared>) {
         let scene_id = Some(scene.id);
         if last_scene.is_some() && last_scene != scene_id {
             let trans = shared.next_transition.lock().take().unwrap_or(settings_trans);
+            stinger = None;
             if trans.kind != TransitionKind::Cut && trans.duration_ms > 0 {
                 frozen.clear();
                 frozen.extend_from_slice(&canvas);
+                if trans.kind == TransitionKind::Stinger && !trans.stinger.is_empty() {
+                    stinger = crate::sources::media::ffmpeg_path().and_then(|ff| Stinger::start(&ff, &trans.stinger, cw, ch, fps));
+                }
+                move_from = last_scene_obj.clone();
                 transition = Some((now, Duration::from_millis(trans.duration_ms as u64), trans));
             } else {
                 transition = None;
             }
         }
         last_scene = scene_id;
+        last_scene_obj = Some(scene.clone());
 
         // --- Programm zeichnen
         pt.fits.clear();
         pt.used.clear();
         pt.slot_map.clear();
-        pt.scene(&scene, &mut canvas, cw, ch, 1.0, now);
+        // Übergang „Verschieben“: gleiche Quellen gleiten von der alten an die neue Stelle.
+        let moving = match (&transition, &move_from) {
+            (Some((start, dur, tr)), Some(old)) if tr.kind == TransitionKind::Move => {
+                let t = (start.elapsed().as_secs_f32() / dur.as_secs_f32().max(0.001)).min(1.0);
+                Some(move_scene(old, &scene, t * t * (3.0 - 2.0 * t)))
+            }
+            _ => None,
+        };
+        pt.scene(moving.as_ref().unwrap_or(&scene), &mut canvas, cw, ch, 1.0, now);
 
         // --- Studio-Modus: Vorschauszene in Anzeigegröße zeichnen
         if let Some(sscene) = &studio_scene {
@@ -372,6 +441,7 @@ fn run(shared: Arc<Shared>) {
         pt.mgr.collect(!suspend || shared.multiview.load(Ordering::Relaxed));
         let used = std::mem::take(&mut pt.used);
         pt.caches.retain(|k, _| used.contains(k));
+        pt.delays.retain(|k, _| used.contains(k));
         *shared.slots.lock() = std::mem::take(&mut pt.slot_map);
         if pt.fades.len() > 4096 {
             pt.fades.clear();
@@ -401,7 +471,19 @@ fn run(shared: Arc<Shared>) {
             let t = start.elapsed().as_secs_f32() / dur.as_secs_f32().max(0.001);
             if t >= 1.0 || frozen.len() != canvas.len() {
                 transition = None;
-            } else {
+                stinger = None;
+                move_from = None;
+            } else if tr.kind == TransitionKind::Stinger {
+                // Bis zum Schnittpunkt das alte Bild, danach das neue; das Video liegt darüber.
+                if start.elapsed() < Duration::from_millis(tr.stinger_point_ms as u64) {
+                    canvas.copy_from_slice(&frozen);
+                }
+                if let Some(sg) = stinger.as_mut() {
+                    if let Some(f) = sg.frame_at(start.elapsed()) {
+                        blit(&mut canvas, cw, ch, &f, cw, ch, 0, 0, 1.0, true, BlendMode::Normal);
+                    }
+                }
+            } else if tr.kind != TransitionKind::Move {
                 apply_transition(&mut canvas, &frozen, cw, ch, tr, t * t * (3.0 - 2.0 * t));
             }
         }
@@ -506,7 +588,25 @@ fn apply_transition(canvas: &mut [u8], frozen: &[u8], cw: u32, ch: u32, tr: &Tra
     let row = (cw * 4) as usize;
     let (w, h) = (cw as usize, ch as usize);
     match tr.kind {
-        TransitionKind::Cut => {}
+        TransitionKind::Cut | TransitionKind::Stinger | TransitionKind::Move => {}
+        TransitionKind::LumaWipe => {
+            let map = luma_map(tr, cw, ch);
+            let soft = tr.softness.clamp(0.0, 1.0) * 0.5 + 0.001;
+            // Schwelle läuft von -soft bis 1+soft.
+            let edge = t * (1.0 + 2.0 * soft) - soft;
+            for (i, l) in map.iter().enumerate() {
+                let l = if tr.invert { 1.0 - *l as f32 / 255.0 } else { *l as f32 / 255.0 };
+                let k = ((edge - l) / soft * 0.5 + 0.5).clamp(0.0, 1.0);
+                if k >= 1.0 {
+                    continue;
+                }
+                let a = (k * 256.0) as u32;
+                let o = i * 4;
+                for c in 0..3 {
+                    canvas[o + c] = mix(canvas[o + c], frozen[o + c], a);
+                }
+            }
+        }
         TransitionKind::Fade => {
             let a = (t * 256.0) as u32;
             for (c, f) in canvas.iter_mut().zip(frozen.iter()) {
@@ -596,6 +696,154 @@ fn apply_transition(canvas: &mut [u8], frozen: &[u8], cw: u32, ch: u32, tr: &Tra
                 }
             }
         }
+    }
+}
+
+/// Graustufenmuster für das Luma-Wischen (zwischengespeichert je Muster und Größe).
+fn luma_map(tr: &Transition, w: u32, h: u32) -> Arc<Vec<u8>> {
+    use crate::model::LumaPattern as P;
+    use parking_lot::Mutex;
+    static CACHE: std::sync::LazyLock<Mutex<HashMap<String, Arc<Vec<u8>>>>> = std::sync::LazyLock::new(Default::default);
+    let key = format!("{:?}|{:?}|{}|{w}x{h}", tr.luma, tr.direction, tr.luma_image);
+    if let Some(m) = CACHE.lock().get(&key) {
+        return m.clone();
+    }
+    let (fw, fh) = (w as f32, h as f32);
+    let mut v = vec![0u8; (w * h) as usize];
+    let from_image = if tr.luma == P::Image && !tr.luma_image.is_empty() {
+        image::open(&tr.luma_image).ok().map(|i| i.resize_exact(w, h, image::imageops::FilterType::Triangle).to_luma8().into_raw())
+    } else {
+        None
+    };
+    if let Some(img) = from_image {
+        v = img;
+    } else {
+        for y in 0..h {
+            for x in 0..w {
+                let (nx, ny) = ((x as f32 + 0.5) / fw, (y as f32 + 0.5) / fh);
+                let (dx, dy) = (nx - 0.5, ny - 0.5);
+                let l = match tr.luma {
+                    P::Linear | P::Image => match tr.direction {
+                        Direction::Left => 1.0 - nx,
+                        Direction::Right => nx,
+                        Direction::Up => 1.0 - ny,
+                        Direction::Down => ny,
+                    },
+                    P::Radial => ((dx * dx + dy * dy).sqrt() / 0.7072).min(1.0),
+                    P::Circle => 1.0 - ((dx * dx + dy * dy).sqrt() / 0.7072).min(1.0),
+                    P::Diamond => ((dx.abs() + dy.abs()) / 1.0).min(1.0),
+                    P::Blinds => (nx * 8.0).fract(),
+                    P::Checker => {
+                        let c = ((nx * 8.0) as u32 + (ny * 4.5) as u32) % 2;
+                        (c as f32 * 0.5 + (ny * 4.5).fract() * 0.5).min(1.0)
+                    }
+                    P::Clock => (dy.atan2(dx) / std::f32::consts::TAU + 0.75).rem_euclid(1.0),
+                };
+                v[(y * w + x) as usize] = (l * 255.0).round() as u8;
+            }
+        }
+    }
+    let m = Arc::new(v);
+    let mut c = CACHE.lock();
+    if c.len() > 16 {
+        c.clear();
+    }
+    c.insert(key, m.clone());
+    m
+}
+
+/// Zwischenszene für den Übergang „Verschieben“.
+fn move_scene(old: &Scene, new: &Scene, t: f32) -> Scene {
+    let lerp = |a: f32, b: f32| a + (b - a) * t;
+    let mut out = new.clone();
+    out.items.clear();
+    // Nur in der alten Szene: blendet aus (liegt hinten).
+    for it in &old.items {
+        if !new.items.iter().any(|n| n.kind.key() == it.kind.key()) && old.item_visible(it) {
+            let mut i = it.clone();
+            i.opacity *= 1.0 - t;
+            i.group = None;
+            out.items.push(i);
+        }
+    }
+    for it in &new.items {
+        let mut i = it.clone();
+        match old.items.iter().find(|o| o.kind.key() == it.kind.key() && old.item_visible(o)) {
+            Some(o) => {
+                i.x = lerp(o.x, it.x);
+                i.y = lerp(o.y, it.y);
+                i.w = lerp(o.w, it.w);
+                i.h = lerp(o.h, it.h);
+                i.angle = lerp(o.angle, it.angle);
+                i.opacity = lerp(o.opacity, it.opacity);
+            }
+            None => i.opacity *= t,
+        }
+        out.items.push(i);
+    }
+    // Gruppen der neuen Szene behalten (Sichtbarkeit).
+    out
+}
+
+/// Stinger-Video: ffmpeg dekodiert im Hintergrund in Leinwandgröße (mit Transparenz).
+struct Stinger {
+    rx: crossbeam_channel::Receiver<Arc<Vec<u8>>>,
+    child: std::process::Child,
+    fps: u32,
+    shown: u64,
+    last: Option<Arc<Vec<u8>>>,
+}
+
+impl Stinger {
+    fn start(ffmpeg: &std::path::Path, path: &str, w: u32, h: u32, fps: u32) -> Option<Self> {
+        use std::io::Read;
+        let webm = path.to_lowercase().ends_with(".webm");
+        let mut c = std::process::Command::new(ffmpeg);
+        c.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+        if webm {
+            // Nur dieser Decoder liest den Alphakanal von WebM/VP9.
+            c.args(["-c:v", "libvpx-vp9"]);
+        }
+        c.args(["-i", path, "-an", "-vf"])
+            .arg(format!("fps={fps},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:-1:-1:color=0x00000000,format=rgba"))
+            .args(["-f", "rawvideo", "pipe:1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        crate::output::no_window(&mut c);
+        let mut child = c.spawn().ok()?;
+        let mut out = child.stdout.take()?;
+        let (tx, rx) = crossbeam_channel::bounded(4);
+        let len = (w * h * 4) as usize;
+        std::thread::spawn(move || loop {
+            let mut buf = vec![0u8; len];
+            if out.read_exact(&mut buf).is_err() || tx.send(Arc::new(buf)).is_err() {
+                break;
+            }
+        });
+        Some(Self { rx, child, fps, shown: 0, last: None })
+    }
+
+    /// Bild passend zur verstrichenen Zeit (älteres verwerfen, nicht warten).
+    fn frame_at(&mut self, elapsed: Duration) -> Option<Arc<Vec<u8>>> {
+        let due = (elapsed.as_secs_f64() * self.fps as f64) as u64;
+        while self.shown <= due {
+            match self.rx.recv_timeout(Duration::from_millis(if self.last.is_none() { 30 } else { 0 })) {
+                Ok(f) => {
+                    self.last = Some(f);
+                    self.shown += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        self.last.clone()
+    }
+}
+
+impl Drop for Stinger {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -748,7 +996,7 @@ mod tests {
         let old = vec![0u8; (w * h * 4) as usize];
         let new = vec![200u8; (w * h * 4) as usize];
         let mut tr = default_transitions()[1].clone();
-        for kind in TransitionKind::ALL.into_iter().filter(|k| *k != TransitionKind::Cut) {
+        for kind in TransitionKind::ALL.into_iter().filter(|k| !matches!(k, TransitionKind::Cut | TransitionKind::Stinger | TransitionKind::Move)) {
             for dir in Direction::ALL {
                 tr.kind = kind;
                 tr.direction = dir;

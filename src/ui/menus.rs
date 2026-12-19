@@ -106,6 +106,22 @@ pub fn source_menu(ui: &mut egui::Ui, s: &Arc<Shared>, st: &mut UiState, id: u64
         }
     });
     ui.separator();
+    if ui.add_enabled(!it.filters.is_empty(), egui::Button::new("Filter kopieren")).clicked() {
+        st.filter_clip = Some(it.filters.clone());
+        ui.close();
+    }
+    if ui.add_enabled(st.filter_clip.is_some(), egui::Button::new("Filter einfügen")).clicked() {
+        if let Some(fs) = st.filter_clip.clone() {
+            let mut p = s.project.write();
+            let fresh: Vec<crate::model::VideoFilter> = fs.into_iter().map(|mut f| { f.id = p.new_id(); f }).collect();
+            if let Some(i) = p.find_item_mut(id) {
+                i.filters.extend(fresh);
+            }
+            drop(p);
+            s.touch();
+        }
+        ui.close();
+    }
     ui.menu_button("Skalierungsfilterung", |ui| {
         for f in ScaleFilter::ALL {
             if ui.radio(it.scale_filter == f, f.label()).clicked() {
@@ -168,8 +184,18 @@ pub fn source_menu(ui: &mut egui::Ui, s: &Arc<Shared>, st: &mut UiState, id: u64
     });
     ui.menu_button("Transformieren", |ui| {
         ui.set_min_width(230.0);
-        if ui.button("Transformation bearbeiten …").clicked() {
-            st.focus_tab = Some(Tab::Properties);
+        if ui.add(egui::Button::new("Transformation bearbeiten …").shortcut_text(st.key_label(crate::hotkeys::Action::EditTransform))).clicked() {
+            st.transform_for = Some(id);
+            ui.close();
+        }
+        if ui.button("Transformation kopieren").clicked() {
+            st.transform_clip = Some(Transform::of(&it));
+            ui.close();
+        }
+        if ui.add_enabled(st.transform_clip.is_some(), egui::Button::new("Transformation einfügen")).clicked() {
+            if let Some(t) = st.transform_clip.clone() {
+                edit_item(s, id, |i, _, _| t.apply(i));
+            }
             ui.close();
         }
         if ui.button("Transformation zurücksetzen").clicked() {
@@ -359,6 +385,23 @@ pub fn empty_menu(ui: &mut egui::Ui, s: &Arc<Shared>, st: &mut UiState, in_previ
         if ui.button("Zoom zurücksetzen").clicked() {
             st.zoom = 1.0;
             st.pan = egui::Vec2::ZERO;
+            ui.close();
+        }
+        ui.separator();
+        let (mut locked, mut safe) = {
+            let g = &s.project.read().settings.general;
+            (g.preview_locked, g.safe_areas)
+        };
+        if ui.checkbox(&mut locked, "Vorschau sperren").changed() {
+            s.project.write().settings.general.preview_locked = locked;
+            s.touch();
+        }
+        if ui.checkbox(&mut safe, "Sichere Bereiche anzeigen").changed() {
+            s.project.write().settings.general.safe_areas = safe;
+            s.touch();
+        }
+        if ui.button("Multiview öffnen").clicked() {
+            st.projectors.push(Projector::Multiview);
             ui.close();
         }
     }
@@ -655,4 +698,34 @@ pub fn rename_dialog(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
 /// Ist die Quelle eine, die ein Bild liefert (nicht Farbe)?
 pub fn has_picture(k: &SourceKind) -> bool {
     !matches!(k, SourceKind::Color { .. })
+}
+
+/// Position, Größe, Zuschnitt und Drehung einer Quelle (zum Kopieren/Einfügen).
+#[derive(Clone, Debug)]
+pub struct Transform {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub crop: crate::model::Crop,
+    pub rotation: u16,
+    pub flip_h: bool,
+    pub flip_v: bool,
+}
+
+impl Transform {
+    pub fn of(i: &crate::model::Item) -> Self {
+        Self { x: i.x, y: i.y, w: i.w, h: i.h, crop: i.crop.clone(), rotation: i.rotation, flip_h: i.flip_h, flip_v: i.flip_v }
+    }
+    pub fn apply(&self, i: &mut crate::model::Item) {
+        i.x = self.x;
+        i.y = self.y;
+        i.w = self.w;
+        i.h = self.h;
+        i.crop = self.crop.clone();
+        i.rotation = self.rotation;
+        i.flip_h = self.flip_h;
+        i.flip_v = self.flip_v;
+        i.fit_pending = false;
+    }
 }

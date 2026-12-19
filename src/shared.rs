@@ -220,7 +220,21 @@ impl Shared {
 
     pub fn log(&self, msg: impl Into<String>) {
         let msg = msg.into();
-        eprintln!("[klarsicht] {msg}");
+        eprintln!("[mlgrt] {msg}");
+        // Auch in die Logdatei (für Fehlersuche nach einem Einsatz).
+        {
+            use std::io::Write;
+            let path = crate::storage::log_path();
+            if let Some(d) = path.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            if std::fs::metadata(&path).map(|m| m.len() > 4_000_000).unwrap_or(false) {
+                let _ = std::fs::rename(&path, path.with_extension("alt.log"));
+            }
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                let _ = writeln!(f, "{} {msg}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+            }
+        }
         let mut l = self.log.lock();
         l.push(msg);
         if l.len() > 200 {

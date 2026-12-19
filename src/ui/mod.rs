@@ -11,7 +11,9 @@ mod help;
 pub mod icons;
 mod on_air;
 mod settings;
+mod collections;
 mod source_props;
+mod transform;
 pub mod splash;
 mod panels;
 
@@ -39,10 +41,11 @@ pub enum Tab {
     OnAir,
     Transitions,
     Superquelle,
+    Media,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 12] = [
+    pub const ALL: [Tab; 13] = [
         Tab::Preview,
         Tab::OnAir,
         Tab::Scenes,
@@ -54,6 +57,7 @@ impl Tab {
         Tab::Collab,
         Tab::Transitions,
         Tab::Superquelle,
+        Tab::Media,
         Tab::Stats,
     ];
     pub fn title(&self) -> &'static str {
@@ -70,6 +74,7 @@ impl Tab {
             Tab::OnAir => "ON AIR",
             Tab::Transitions => "Übergänge",
             Tab::Superquelle => "Superquelle",
+            Tab::Media => "Mediensteuerung",
         }
     }
 }
@@ -147,6 +152,12 @@ pub struct UiState {
     pub transform_for: Option<u64>,
     /// Eingabefeld für Stream-Adressen in der Medienquelle.
     pub media_url_buf: String,
+    pub filter_clip: Option<Vec<crate::model::VideoFilter>>,
+    /// Im Transformieren-Dialog das Seitenverhältnis halten.
+    pub keep_aspect: bool,
+    pub prompt: Option<collections::Prompt>,
+    pub show_log: bool,
+    pub transform_clip: Option<menus::Transform>,
     /// Kamera-Formate, die gerade abgefragt wurden (Index → Liste).
     pub cam_formats: std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<u32, Vec<(u32, u32, u32)>>>>,
     pub filter_sel: Option<u64>,
@@ -303,6 +314,11 @@ impl App {
                 filters_for: None,
                 transform_for: None,
                 media_url_buf: String::new(),
+                filter_clip: None,
+                keep_aspect: true,
+                prompt: None,
+                show_log: false,
+                transform_clip: None,
                 cam_formats: Default::default(),
                 filter_sel: None,
                 filter_clipboard: vec![],
@@ -355,7 +371,16 @@ impl App {
     fn save(&mut self, force: bool) {
         let rev = self.shared.rev();
         if rev != self.saved_rev && (force || self.last_save.elapsed() > Duration::from_secs(2)) {
+            // Mixer-Spuren von Szenenquellen (Medien, Audio) nachziehen bzw. entfernen.
+            if self.shared.project.write().sync_source_tracks() {
+                self.shared.touch();
+            }
             crate::storage::save_project(&self.shared.project.read());
+            // Szenensammlung mitsichern (OBS: jede Sammlung eine eigene Datei).
+            {
+                let p = self.shared.project.read();
+                crate::storage::save_collection(&p.settings.collection, &crate::storage::Collection::of(&p));
+            }
             self.saved_rev = rev;
             self.last_save = Instant::now();
         }
@@ -410,6 +435,21 @@ impl App {
                         ui.close();
                     }
                     ui.separator();
+                    collections::collection_menu(ui, &self.shared, &mut self.st);
+                    if ui.button("Aufnahmen remuxen (MKV → MP4) …").clicked() {
+                        collections::remux_dialog(&self.shared, &mut self.st);
+                        ui.close();
+                    }
+                    if ui.button("Aufnahmeordner öffnen").clicked() {
+                        let d = self.shared.project.read().settings.record_dir.clone();
+                        settings::open_folder(std::path::Path::new(&d));
+                        ui.close();
+                    }
+                    if ui.button("Protokoll anzeigen").clicked() {
+                        self.st.show_log = true;
+                        ui.close();
+                    }
+                    ui.separator();
                     if ui.button("Einstellungen …").clicked() {
                         self.st.settings = Some(self.shared.project.read().settings.clone());
                         ui.close();
@@ -435,6 +475,25 @@ impl App {
                             self.layout_dirty_at = Some(Instant::now());
                         }
                     }
+                    ui.separator();
+                    if ui.add(egui::Button::new("Multiview").shortcut_text(self.st.key_label(crate::hotkeys::Action::Multiview))).clicked() {
+                        self.st.projectors.push(Projector::Multiview);
+                        ui.close();
+                    }
+                    ui.menu_button("Projektor öffnen", |ui| {
+                        if ui.button("Programm").clicked() {
+                            self.st.projectors.push(Projector::Program);
+                            ui.close();
+                        }
+                        if ui.button("Vorschau (Studio-Modus)").clicked() {
+                            self.st.projectors.push(Projector::Preview);
+                            ui.close();
+                        }
+                        if ui.button("Multiview").clicked() {
+                            self.st.projectors.push(Projector::Multiview);
+                            ui.close();
+                        }
+                    });
                     ui.separator();
                     if ui.button("Layout zurücksetzen").clicked() {
                         self.dock = default_layout();
@@ -1003,6 +1062,8 @@ impl eframe::App for App {
         }
         projector::show_all(&ctx, &self.shared, &mut self.st);
         filters::show(&ctx, &self.shared, &mut self.st);
+        transform::show(&ctx, &self.shared, &mut self.st);
+        collections::show(&ctx, &self.shared, &mut self.st);
         menus::rename_dialog(&ctx, &self.shared, &mut self.st);
         // Vorschaugrößen an den Compositor melden (größte angezeigte Größe gewinnt).
         let pw = if self.st.want_preview_w == 0 { 1280 } else { self.st.want_preview_w };

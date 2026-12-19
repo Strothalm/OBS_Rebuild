@@ -79,6 +79,16 @@ pub struct AudioBuf {
     pub open: AtomicBool,
 }
 
+pub fn ffmpeg_path() -> Option<PathBuf> {
+    FFMPEG.read().clone()
+}
+
+/// Dauer einer Datei in Sekunden (für den Stinger-Übergang), `None` bei Fehler.
+pub fn duration_of(path: &str) -> Option<f64> {
+    let ff = ffmpeg_path()?;
+    probe(&ff, path, &[]).ok().map(|p| p.dur).filter(|d| *d > 0.0)
+}
+
 pub fn set_ffmpeg(p: Option<PathBuf>) {
     *FFMPEG.write() = p;
 }

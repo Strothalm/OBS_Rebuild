@@ -1,10 +1,42 @@
 //! Videofilter auf RGBA-Bildern: Farbkorrektur, Chroma-Key, Weichzeichnen, Schärfen,
 //! dazu Drehen in 90°-Schritten und Spiegeln.
 
-use crate::model::{FilterKind, VideoFilter};
+use crate::model::{FilterKind, MaskMode, VideoFilter};
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+
+/// Braucht der Filtersatz laufend neue Bilder (auch wenn die Quelle steht)?
+pub fn animated(filters: &[VideoFilter]) -> bool {
+    filters.iter().any(|f| f.enabled && matches!(f.kind, FilterKind::Scroll { .. }))
+}
+
+/// Zusätzlicher Zuschnitt aus Filtern: links, oben, rechts, unten.
+pub fn extra_crop(filters: &[VideoFilter]) -> [u32; 4] {
+    let mut c = [0u32; 4];
+    for f in filters.iter().filter(|f| f.enabled) {
+        if let FilterKind::Crop { left, top, right, bottom } = f.kind {
+            c[0] += left;
+            c[1] += top;
+            c[2] += right;
+            c[3] += bottom;
+        }
+    }
+    c
+}
+
+/// Renderverzögerung in Millisekunden (Summe, höchstens 500).
+pub fn delay_ms(filters: &[VideoFilter]) -> u32 {
+    filters.iter().filter(|f| f.enabled).map(|f| if let FilterKind::RenderDelay { ms } = f.kind { ms } else { 0 }).sum::<u32>().min(500)
+}
 
 /// Wendet alle aktiven Filter nacheinander an. Gibt zurück, ob das Bild danach Transparenz hat.
 pub fn apply(filters: &[VideoFilter], data: &mut [u8], w: u32, h: u32) -> bool {
+    apply_at(filters, data, w, h, 0.0)
+}
+
+/// Wie `apply`, mit Zeit in Sekunden für bewegte Filter (Scrollen).
+pub fn apply_at(filters: &[VideoFilter], data: &mut [u8], w: u32, h: u32, t: f32) -> bool {
     let mut alpha = false;
     for f in filters.iter().filter(|f| f.enabled) {
         match &f.kind {
@@ -17,9 +49,265 @@ pub fn apply(filters: &[VideoFilter], data: &mut [u8], w: u32, h: u32) -> bool {
             }
             FilterKind::Blur { radius } => box_blur(data, w, h, radius.round().clamp(0.0, 40.0) as usize),
             FilterKind::Sharpen { amount } => sharpen(data, w, h, *amount),
+            FilterKind::ColorKey { color, similarity, smoothness } => {
+                color_key(data, *color, *similarity, *smoothness);
+                alpha = true;
+            }
+            FilterKind::LumaKey { min, max, smooth_min, smooth_max } => {
+                luma_key(data, *min, *max, *smooth_min, *smooth_max);
+                alpha = true;
+            }
+            FilterKind::ImageMask { path, mode, color, opacity } => {
+                if image_mask(data, w, h, path, *mode, *color, *opacity) && matches!(mode, MaskMode::AlphaFromAlpha | MaskMode::AlphaFromColor) {
+                    alpha = true;
+                }
+            }
+            FilterKind::Lut { path, amount } => apply_lut(data, path, *amount),
+            FilterKind::Scroll { speed_x, speed_y } => scroll(data, w, h, speed_x * t, speed_y * t),
+            // Werden im Compositor behandelt.
+            FilterKind::Crop { .. } | FilterKind::RenderDelay { .. } => {}
         }
     }
     alpha
+}
+
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    if e1 <= e0 {
+        return if x >= e0 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn color_key(data: &mut [u8], key: [u8; 3], similarity: f32, smoothness: f32) {
+    let k = [key[0] as f32 / 255.0, key[1] as f32 / 255.0, key[2] as f32 / 255.0];
+    let sim = similarity.clamp(0.001, 1.0);
+    let sm = smoothness.clamp(0.0, 1.0);
+    for px in data.chunks_exact_mut(4) {
+        let d = ((px[0] as f32 / 255.0 - k[0]).powi(2) + (px[1] as f32 / 255.0 - k[1]).powi(2) + (px[2] as f32 / 255.0 - k[2]).powi(2)).sqrt() / 3f32.sqrt();
+        let a = smoothstep(sim, sim + sm, d);
+        px[3] = (px[3] as f32 * a) as u8;
+    }
+}
+
+fn luma_key(data: &mut [u8], min: f32, max: f32, smin: f32, smax: f32) {
+    for px in data.chunks_exact_mut(4) {
+        let y = (0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32) / 255.0;
+        // Sichtbar zwischen min und max, weiche Kanten außen.
+        let lo = if smin > 0.0 { smoothstep(min - smin, min, y) } else if y >= min { 1.0 } else { 0.0 };
+        let hi = if smax > 0.0 { 1.0 - smoothstep(max, max + smax, y) } else if y <= max { 1.0 } else { 0.0 };
+        px[3] = (px[3] as f32 * lo * hi) as u8;
+    }
+}
+
+static MASKS: LazyLock<Mutex<HashMap<(String, u32, u32), Option<Arc<Vec<u8>>>>>> = LazyLock::new(Default::default);
+
+/// Maskenbild auf w×h gestreckt laden (zwischengespeichert).
+fn mask_image(path: &str, w: u32, h: u32) -> Option<Arc<Vec<u8>>> {
+    let key = (path.to_string(), w, h);
+    if let Some(m) = MASKS.lock().get(&key) {
+        return m.clone();
+    }
+    let img = image::open(path).ok().map(|i| Arc::new(i.resize_exact(w, h, image::imageops::FilterType::Triangle).to_rgba8().into_raw()));
+    let mut map = MASKS.lock();
+    if map.len() > 32 {
+        map.clear();
+    }
+    map.insert(key, img.clone());
+    img
+}
+
+fn image_mask(data: &mut [u8], w: u32, h: u32, path: &str, mode: MaskMode, color: [u8; 3], opacity: f32) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let Some(m) = mask_image(path, w, h) else { return false };
+    let op = opacity.clamp(0.0, 1.0);
+    let tint = [color[0] as f32 / 255.0, color[1] as f32 / 255.0, color[2] as f32 / 255.0];
+    for (px, mp) in data.chunks_exact_mut(4).zip(m.chunks_exact(4)) {
+        match mode {
+            MaskMode::AlphaFromAlpha => px[3] = (px[3] as f32 * (1.0 - op + op * mp[3] as f32 / 255.0)) as u8,
+            MaskMode::AlphaFromColor => {
+                let y = (0.2126 * mp[0] as f32 + 0.7152 * mp[1] as f32 + 0.0722 * mp[2] as f32) / 255.0;
+                px[3] = (px[3] as f32 * (1.0 - op + op * y)) as u8;
+            }
+            MaskMode::Multiply | MaskMode::Add | MaskMode::Subtract => {
+                let a = op * mp[3] as f32 / 255.0;
+                for c in 0..3 {
+                    let s = px[c] as f32;
+                    let v = mp[c] as f32 * tint[c];
+                    let r = match mode {
+                        MaskMode::Multiply => s * v / 255.0,
+                        MaskMode::Add => s + v,
+                        _ => s - v,
+                    };
+                    px[c] = (s + (r - s) * a).clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// 3D-Farbtabelle (Würfel mit `size`³ Einträgen, Rot läuft am schnellsten).
+pub struct Lut {
+    size: usize,
+    data: Vec<[f32; 3]>,
+    /// Vorgerechnet: 64×64×64 Einträge für schnelles Nachschlagen.
+    fast: std::sync::OnceLock<Vec<[u8; 3]>>,
+}
+
+static LUTS: LazyLock<Mutex<HashMap<String, Option<Arc<Lut>>>>> = LazyLock::new(Default::default);
+
+/// .cube-Datei (Adobe/Resolve) einlesen.
+pub fn parse_cube(text: &str) -> Option<Lut> {
+    let mut size = 0usize;
+    let mut data = vec![];
+    let (mut dmin, mut dmax) = ([0f32; 3], [1f32; 3]);
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        if let Some(v) = l.strip_prefix("LUT_3D_SIZE") {
+            size = v.trim().parse().ok()?;
+            continue;
+        }
+        let parse3 = |v: &str| -> Option<[f32; 3]> {
+            let mut it = v.split_whitespace().map(|x| x.parse::<f32>());
+            Some([it.next()?.ok()?, it.next()?.ok()?, it.next()?.ok()?])
+        };
+        if let Some(v) = l.strip_prefix("DOMAIN_MIN") {
+            dmin = parse3(v)?;
+            continue;
+        }
+        if let Some(v) = l.strip_prefix("DOMAIN_MAX") {
+            dmax = parse3(v)?;
+            continue;
+        }
+        if l.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+            continue; // TITLE, LUT_1D_SIZE …
+        }
+        if let Some(rgb) = parse3(l) {
+            data.push([
+                (rgb[0] - dmin[0]) / (dmax[0] - dmin[0]).max(1e-6),
+                (rgb[1] - dmin[1]) / (dmax[1] - dmin[1]).max(1e-6),
+                (rgb[2] - dmin[2]) / (dmax[2] - dmin[2]).max(1e-6),
+            ]);
+        }
+    }
+    (size >= 2 && data.len() == size * size * size).then_some(Lut { size, data, fast: Default::default() })
+}
+
+/// OBS-PNG-LUT: 512×512 mit 8×8 Kacheln zu je 64×64 (Blau wählt die Kachel).
+fn parse_png_lut(path: &str) -> Option<Lut> {
+    let img = image::open(path).ok()?.to_rgb8();
+    let (w, h) = img.dimensions();
+    let tiles = (w as f32).cbrt().round() as u32; // 512 → 8
+    let size = (tiles * tiles) as usize; // 64
+    if w != h || (tiles * tiles * tiles) != w || size < 2 {
+        return None;
+    }
+    let mut data = vec![[0f32; 3]; size * size * size];
+    for b in 0..size {
+        let (tx, ty) = (b as u32 % tiles, b as u32 / tiles);
+        for g in 0..size {
+            for r in 0..size {
+                let p = img.get_pixel(tx * size as u32 + r as u32, ty * size as u32 + g as u32);
+                data[r + g * size + b * size * size] = [p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0];
+            }
+        }
+    }
+    Some(Lut { size, data, fast: Default::default() })
+}
+
+fn lut_for(path: &str) -> Option<Arc<Lut>> {
+    if let Some(l) = LUTS.lock().get(path) {
+        return l.clone();
+    }
+    let lower = path.to_lowercase();
+    let lut = if lower.ends_with(".cube") {
+        std::fs::read_to_string(path).ok().and_then(|t| parse_cube(&t))
+    } else {
+        parse_png_lut(path)
+    }
+    .map(Arc::new);
+    LUTS.lock().insert(path.to_string(), lut.clone());
+    lut
+}
+
+impl Lut {
+    pub fn table(&self) -> &[[u8; 3]] {
+        self.fast.get_or_init(|| {
+            (0..64 * 64 * 64)
+                .map(|i| {
+                    let o = self.sample((i & 63) as f32 / 63.0, ((i >> 6) & 63) as f32 / 63.0, (i >> 12) as f32 / 63.0);
+                    [(o[0] * 255.0).round().clamp(0.0, 255.0) as u8, (o[1] * 255.0).round().clamp(0.0, 255.0) as u8, (o[2] * 255.0).round().clamp(0.0, 255.0) as u8]
+                })
+                .collect()
+        })
+    }
+
+    /// Trilinear nachschlagen (Werte 0..1).
+    pub fn sample(&self, r: f32, g: f32, b: f32) -> [f32; 3] {
+        let n = self.size;
+        let f = |v: f32| {
+            let x = v.clamp(0.0, 1.0) * (n - 1) as f32;
+            let i = (x.floor() as usize).min(n - 2);
+            (i, x - i as f32)
+        };
+        let (ri, rf) = f(r);
+        let (gi, gf) = f(g);
+        let (bi, bf) = f(b);
+        let at = |r: usize, g: usize, b: usize| self.data[r + g * n + b * n * n];
+        let mut out = [0f32; 3];
+        for c in 0..3 {
+            let c00 = at(ri, gi, bi)[c] * (1.0 - rf) + at(ri + 1, gi, bi)[c] * rf;
+            let c10 = at(ri, gi + 1, bi)[c] * (1.0 - rf) + at(ri + 1, gi + 1, bi)[c] * rf;
+            let c01 = at(ri, gi, bi + 1)[c] * (1.0 - rf) + at(ri + 1, gi, bi + 1)[c] * rf;
+            let c11 = at(ri, gi + 1, bi + 1)[c] * (1.0 - rf) + at(ri + 1, gi + 1, bi + 1)[c] * rf;
+            let c0 = c00 * (1.0 - gf) + c10 * gf;
+            let c1 = c01 * (1.0 - gf) + c11 * gf;
+            out[c] = c0 * (1.0 - bf) + c1 * bf;
+        }
+        out
+    }
+}
+
+fn apply_lut(data: &mut [u8], path: &str, amount: f32) {
+    if path.is_empty() {
+        return;
+    }
+    let Some(lut) = lut_for(path) else { return };
+    let table = lut.table();
+    let a = (amount.clamp(0.0, 1.0) * 256.0) as u32;
+    for px in data.chunks_exact_mut(4) {
+        // 6 Bit je Kanal mit Rundung: Abweichung höchstens ±2 von 255.
+        let q = |v: u8| ((v as u32 * 63 + 127) / 255) as usize;
+        let o = table[q(px[0]) | (q(px[1]) << 6) | (q(px[2]) << 12)];
+        for c in 0..3 {
+            px[c] = ((px[c] as u32 * (256 - a) + o[c] as u32 * a) >> 8) as u8;
+        }
+    }
+}
+
+fn scroll(data: &mut [u8], w: u32, h: u32, dx: f32, dy: f32) {
+    let (w, h) = (w as i64, h as i64);
+    let ox = (dx.round() as i64).rem_euclid(w.max(1));
+    let oy = (dy.round() as i64).rem_euclid(h.max(1));
+    if ox == 0 && oy == 0 {
+        return;
+    }
+    let src = data.to_vec();
+    let row = (w * 4) as usize;
+    for y in 0..h {
+        let sy = (y + oy) % h;
+        let d = &mut data[(y as usize) * row..(y as usize + 1) * row];
+        let s = &src[(sy as usize) * row..(sy as usize + 1) * row];
+        let split = (ox * 4) as usize;
+        d[..row - split].copy_from_slice(&s[split..]);
+        d[row - split..].copy_from_slice(&s[..split]);
+    }
 }
 
 fn color_correction(data: &mut [u8], brightness: f32, contrast: f32, gamma: f32, saturation: f32, hue: f32) {
@@ -163,6 +451,52 @@ fn sharpen(data: &mut [u8], w: u32, h: u32, amount: f32) {
 }
 
 /// Dreht (90°-Schritte) und spiegelt. Liefert das neue Bild und seine Größe.
+/// Um einen beliebigen Winkel drehen (bilinear, Ränder durchsichtig). Liefert neue Größe.
+pub fn rotate_free(src: &[u8], w: u32, h: u32, deg: f32, out: &mut Vec<u8>) -> (u32, u32) {
+    let (s, c) = deg.to_radians().sin_cos();
+    let (fw, fh) = (w as f32, h as f32);
+    let nw = (fw * c.abs() + fh * s.abs()).ceil().max(1.0) as u32;
+    let nh = (fw * s.abs() + fh * c.abs()).ceil().max(1.0) as u32;
+    out.clear();
+    out.resize((nw * nh * 4) as usize, 0);
+    let (cx, cy) = (fw / 2.0, fh / 2.0);
+    let (ncx, ncy) = (nw as f32 / 2.0, nh as f32 / 2.0);
+    let px = |x: i32, y: i32| -> [f32; 4] {
+        if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+            return [0.0; 4];
+        }
+        let i = ((y as u32 * w + x as u32) * 4) as usize;
+        [src[i] as f32, src[i + 1] as f32, src[i + 2] as f32, src[i + 3] as f32]
+    };
+    for y in 0..nh {
+        for x in 0..nw {
+            // Rückwärts drehen: woher im Original kommt dieses Pixel?
+            let dx = x as f32 + 0.5 - ncx;
+            let dy = y as f32 + 0.5 - ncy;
+            let sx = c * dx + s * dy + cx - 0.5;
+            let sy = -s * dx + c * dy + cy - 0.5;
+            if sx < -1.0 || sy < -1.0 || sx > fw || sy > fh {
+                continue;
+            }
+            let (x0, y0) = (sx.floor() as i32, sy.floor() as i32);
+            let (tx, ty) = (sx - x0 as f32, sy - y0 as f32);
+            let (a, b, cc, d) = (px(x0, y0), px(x0 + 1, y0), px(x0, y0 + 1), px(x0 + 1, y0 + 1));
+            let o = ((y * nw + x) * 4) as usize;
+            // Mit Alpha gewichtet mischen, damit Kanten nicht dunkel werden.
+            let wts = [(1.0 - tx) * (1.0 - ty) * a[3], tx * (1.0 - ty) * b[3], (1.0 - tx) * ty * cc[3], tx * ty * d[3]];
+            let wsum: f32 = wts.iter().sum();
+            let alpha = (1.0 - tx) * (1.0 - ty) * a[3] + tx * (1.0 - ty) * b[3] + (1.0 - tx) * ty * cc[3] + tx * ty * d[3];
+            if wsum > 0.0 {
+                for k in 0..3 {
+                    out[o + k] = ((a[k] * wts[0] + b[k] * wts[1] + cc[k] * wts[2] + d[k] * wts[3]) / wsum).round() as u8;
+                }
+            }
+            out[o + 3] = alpha.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    (nw, nh)
+}
+
 pub fn orient(src: &[u8], w: u32, h: u32, rotation: u16, flip_h: bool, flip_v: bool, out: &mut Vec<u8>) -> (u32, u32) {
     let rot = (rotation / 90) % 4;
     let (ow, oh) = if rot % 2 == 1 { (h, w) } else { (w, h) };
@@ -191,6 +525,38 @@ pub fn orient(src: &[u8], w: u32, h: u32, rotation: u16, flip_h: bool, flip_v: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn vf(kind: FilterKind) -> VideoFilter {
+        VideoFilter { id: 1, name: String::new(), enabled: true, kind }
+    }
+
+    #[test]
+    fn color_and_luma_key() {
+        let mut d = vec![0, 255, 0, 255, 200, 50, 50, 255];
+        apply(&[vf(FilterKind::ColorKey { color: [0, 255, 0], similarity: 0.2, smoothness: 0.05 })], &mut d, 2, 1);
+        assert_eq!(d[3], 0);
+        assert_eq!(d[7], 255);
+        let mut d = vec![10, 10, 10, 255, 250, 250, 250, 255, 128, 128, 128, 255];
+        apply(&[vf(FilterKind::LumaKey { min: 0.2, max: 0.8, smooth_min: 0.0, smooth_max: 0.0 })], &mut d, 3, 1);
+        assert_eq!((d[3], d[7], d[11]), (0, 0, 255));
+    }
+
+    #[test]
+    fn cube_lut_and_scroll() {
+        // Invertierende 2er-LUT.
+        let cube = "LUT_3D_SIZE 2\n1 1 1\n0 1 1\n1 0 1\n0 0 1\n1 1 0\n0 1 0\n1 0 0\n0 0 0\n";
+        let lut = parse_cube(cube).unwrap();
+        let o = lut.sample(1.0, 0.0, 0.0);
+        assert!((o[0] - 0.0).abs() < 1e-5 && (o[1] - 1.0).abs() < 1e-5 && (o[2] - 1.0).abs() < 1e-5);
+        let o = lut.sample(0.5, 0.5, 0.5);
+        assert!((o[0] - 0.5).abs() < 1e-5);
+        // Scrollen um 1 Pixel nach links mit Umlauf.
+        let mut d = vec![1, 1, 1, 255, 2, 2, 2, 255, 3, 3, 3, 255];
+        apply_at(&[vf(FilterKind::Scroll { speed_x: 1.0, speed_y: 0.0 })], &mut d, 3, 1, 1.0);
+        assert_eq!((d[0], d[4], d[8]), (2, 3, 1));
+        assert_eq!(extra_crop(&[vf(FilterKind::Crop { left: 5, top: 1, right: 2, bottom: 0 })]), [5, 1, 2, 0]);
+        assert_eq!(delay_ms(&[vf(FilterKind::RenderDelay { ms: 900 })]), 500);
+    }
     use crate::model::VideoFilter;
 
     fn filt(kind: FilterKind) -> Vec<VideoFilter> {
