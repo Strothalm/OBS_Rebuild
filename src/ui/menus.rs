@@ -341,7 +341,7 @@ pub fn source_menu(ui: &mut egui::Ui, s: &Arc<Shared>, st: &mut UiState, id: u64
         ui.close();
     }
     if ui.add(egui::Button::new("Eigenschaften").shortcut_text(st.key_label(crate::hotkeys::Action::Properties))).clicked() {
-        st.focus_tab = Some(Tab::Properties);
+        super::props_window::open(s, st, id, false);
         ui.close();
     }
 }

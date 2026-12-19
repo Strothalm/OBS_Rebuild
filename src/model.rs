@@ -317,16 +317,19 @@ pub enum ClockMode {
     CountdownFor,
     /// Vorwärts ab dem ersten Zeigen.
     Stopwatch,
+    /// Wecker: zeigt die Uhrzeit, löst um die Weckzeit die Aktion aus.
+    Alarm,
 }
 
 impl ClockMode {
-    pub const ALL: [ClockMode; 4] = [ClockMode::Time, ClockMode::CountdownTo, ClockMode::CountdownFor, ClockMode::Stopwatch];
+    pub const ALL: [ClockMode; 5] = [ClockMode::Time, ClockMode::CountdownTo, ClockMode::CountdownFor, ClockMode::Stopwatch, ClockMode::Alarm];
     pub fn label(&self) -> &'static str {
         match self {
             ClockMode::Time => "Uhrzeit",
             ClockMode::CountdownTo => "Countdown bis Uhrzeit",
             ClockMode::CountdownFor => "Countdown (Dauer)",
             ClockMode::Stopwatch => "Stoppuhr",
+            ClockMode::Alarm => "Wecker (Uhrzeit, Aktion zur Weckzeit)",
         }
     }
 }
@@ -351,6 +354,41 @@ pub struct ClockCfg {
     pub color: [u8; 4],
     pub shadow: bool,
     pub ext: TextExt,
+    /// Was passiert, wenn der Countdown abläuft bzw. der Wecker klingelt (nur, wenn die Szene live ist).
+    pub action: ClockAction,
+    /// Stoppuhr: nach so vielen Sekunden die Aktion auslösen (0 = nie).
+    pub stopwatch_limit_s: u32,
+    /// Warnton beim Ablauf.
+    pub beep: bool,
+}
+
+/// Aktion am Ende eines Countdowns, eines Weckers oder einer Stoppuhr.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub enum ClockAction {
+    #[default]
+    None,
+    /// Auf diese Szene schalten (mit dem aktuellen Übergang).
+    SwitchScene(u64),
+    StartRecording,
+    StopRecording,
+    StartStream,
+    StopStream,
+    /// Eine Quelle ein- oder ausblenden.
+    ToggleItem(u64),
+}
+
+impl ClockAction {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ClockAction::None => "Nichts",
+            ClockAction::SwitchScene(_) => "Auf Szene schalten",
+            ClockAction::StartRecording => "Aufnahme starten",
+            ClockAction::StopRecording => "Aufnahme beenden",
+            ClockAction::StartStream => "Stream starten",
+            ClockAction::StopStream => "Stream beenden",
+            ClockAction::ToggleItem(_) => "Quelle ein-/ausblenden",
+        }
+    }
 }
 
 impl Default for ClockCfg {
@@ -368,6 +406,9 @@ impl Default for ClockCfg {
             color: [255, 255, 255, 255],
             shadow: true,
             ext: TextExt::default(),
+            action: ClockAction::None,
+            stopwatch_limit_s: 0,
+            beep: false,
         }
     }
 }

@@ -34,13 +34,14 @@ pub fn dock_style(style: &mut egui_dock::Style) {
     style.tab.tab_body.corner_radius = CornerRadius::same(16);
     style.tab.tab_body.inner_margin = Margin::same(10);
     let r = CornerRadius::same(10);
-    style.tab.active.bg_fill = glass::fg(34);
-    style.tab.active.outline_color = glass::fg(52);
+    // Reiter wie kleine Glasplatten: aktiver Reiter heller mit Lichtkante, beim Überfahren leuchtet der Rand.
+    style.tab.active.bg_fill = glass::fg(30);
+    style.tab.active.outline_color = glass::lerp_color(glass::fg(70), glass::accent(), 0.25);
     style.tab.active.text_color = glass::text();
     style.tab.active.corner_radius = r;
     style.tab.focused = style.tab.active.clone();
-    style.tab.focused.bg_fill = glass::fg(36);
-    style.tab.focused.outline_color = glass::fg(50);
+    style.tab.focused.bg_fill = glass::with_alpha(glass::accent(), 46);
+    style.tab.focused.outline_color = glass::with_alpha(glass::accent(), 150);
     style.tab.active_with_kb_focus = style.tab.active.clone();
     style.tab.focused_with_kb_focus = style.tab.focused.clone();
     style.tab.inactive.bg_fill = Color32::TRANSPARENT;
@@ -49,7 +50,8 @@ pub fn dock_style(style: &mut egui_dock::Style) {
     style.tab.inactive.corner_radius = r;
     style.tab.inactive_with_kb_focus = style.tab.inactive.clone();
     style.tab.hovered = style.tab.inactive.clone();
-    style.tab.hovered.bg_fill = glass::fg(16);
+    style.tab.hovered.bg_fill = glass::fg(18);
+    style.tab.hovered.outline_color = glass::lerp_color(glass::fg(60), glass::accent(), 0.4);
     style.tab.hovered.text_color = glass::text();
     style.overlay.selection_color = glass::with_alpha(glass::accent(), 50);
     style.overlay.selection_stroke_width = 2.0;
@@ -697,8 +699,7 @@ fn sources(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                         }
                     }
                     if resp.double_clicked() {
-                        st.selected_item = Some(it.id);
-                        st.focus_tab = Some(Tab::Properties);
+                        super::props_window::open(s, st, it.id, false);
                     }
                     let id = it.id;
                     resp.context_menu(|ui| super::menus::source_menu(ui, s, st, id));
@@ -998,7 +999,7 @@ fn mixer(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                 (vec![], Some(String::new()))
             }
             crate::model::TrackKind::Input { device } => (crate::audio::list_input_devices(), device.clone()),
-            crate::model::TrackKind::Desktop { device } => (crate::audio::list_output_devices(), device.clone()),
+            crate::model::TrackKind::Desktop { device } => (crate::audio::list_desktop_devices(), device.clone()),
             crate::model::TrackKind::Network { host, feed, .. } => {
                 ui.label(RichText::new(format!("{feed} von {host}")).size(12.0));
                 (vec![], Some(String::new()))

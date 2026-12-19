@@ -216,3 +216,44 @@ pub fn toggle_pause(s: &Arc<Shared>, st: &mut UiState) {
         Err(e) => st.toast(e, true),
     }
 }
+
+/// Aktion eines abgelaufenen Countdowns/Weckers ausführen (ohne Rückfragen, er ist ja eingestellt).
+pub fn clock_action(s: &Arc<Shared>, st: &mut UiState, uid: u64) {
+    use crate::model::{ClockAction, SourceKind};
+    let (action, name, beep) = {
+        let p = s.project.read();
+        let found = p.scenes.iter().flat_map(|sc| sc.items.iter()).find_map(|i| match &i.kind {
+            SourceKind::Clock(c) if c.uid == uid => Some((c.action.clone(), i.name.clone(), c.beep)),
+            _ => None,
+        });
+        let Some(f) = found else { return };
+        f
+    };
+    if beep {
+        s.alerts.test_beep();
+    }
+    let rec = s.outputs.lock().rec.is_some();
+    let live = s.outputs.lock().stream.is_some();
+    match action {
+        ClockAction::None => {}
+        ClockAction::SwitchScene(id) => {
+            let idx = s.project.read().scenes.iter().position(|x| x.id == id);
+            if let Some(i) = idx {
+                super::on_air::cut_to(s, i);
+                st.toast(format!("„{name}“ abgelaufen: Szene gewechselt"), false);
+            }
+        }
+        ClockAction::StartRecording if !rec => start_recording(s, st),
+        ClockAction::StopRecording if rec => run(s, st, Pending::StopRecording),
+        ClockAction::StartStream if !live => run(s, st, Pending::StartStream),
+        ClockAction::StopStream if live => run(s, st, Pending::StopStream),
+        ClockAction::ToggleItem(id) => {
+            if let Some(it) = s.project.write().find_item_mut(id) {
+                it.visible = !it.visible;
+            }
+            s.touch();
+        }
+        _ => {}
+    }
+    s.log(format!("Uhr „{name}“ abgelaufen → {}", action.label()));
+}

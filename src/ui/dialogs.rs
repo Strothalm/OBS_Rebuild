@@ -125,11 +125,7 @@ impl AddKind {
 pub fn add_menu(ui: &mut egui::Ui, st: &mut UiState) {
     ui.set_min_width(250.0);
     for (label, kind) in ADD_KINDS {
-        let r = ui.horizontal(|ui| {
-            super::icons::show(ui, kind.icon(), 14.0, glass::dim());
-            ui.add(egui::Button::new(*label).frame(false))
-        });
-        if r.inner.clicked() {
+        if glass::menu_item(ui, Some(kind.icon()), label).clicked() {
             st.add_dialog = Some(AddDialog::new(*kind));
             ui.close();
         }
@@ -137,15 +133,20 @@ pub fn add_menu(ui: &mut egui::Ui, st: &mut UiState) {
 }
 
 pub struct AddDialog {
-    kind: AddKind,
+    /// Gewählter Typ links; `None` = „Kürzlich erstellt“.
+    kind: Option<AddKind>,
     choices: Vec<Choice>,
     pick: usize,
     name: String,
     text: String,
     color: [u8; 4],
-    /// Vorhandene Quelle verwenden (Index in `existing`).
-    use_existing: Option<usize>,
-    existing: Vec<crate::model::Item>,
+    /// Angeklickte vorhandene Quelle (Kachel).
+    existing_pick: Option<u64>,
+    /// Namensfeld für eine neue Quelle ist offen.
+    naming: bool,
+    /// Namensfeld eben geöffnet (Text markieren, Fokus setzen).
+    name_fresh: bool,
+    visible: bool,
     scene_pick: u64,
     url: String,
     game_any: bool,
@@ -153,37 +154,50 @@ pub struct AddDialog {
 
 impl AddDialog {
     pub fn new(kind: AddKind) -> Self {
-        let choices = match kind {
-            AddKind::Monitor => sources::list_monitors(),
-            AddKind::Window | AddKind::Game => sources::list_windows(),
-            AddKind::Webcam => sources::list_webcams(),
-            AddKind::AudioIn => crate::audio::list_input_devices()
-                .into_iter()
-                .map(|d| Choice { label: d.clone(), kind: SourceKind::AudioIn { uid: 0, device: Some(d) } })
-                .collect(),
-            AddKind::AppAudio => crate::audio::app_capture::list_programs()
-                .into_iter()
-                .map(|p| Choice { label: p.clone(), kind: SourceKind::AppAudio { uid: 0, exe: p } })
-                .collect(),
-            AddKind::AudioOut => crate::audio::list_output_devices()
-                .into_iter()
-                .map(|d| Choice { label: d.clone(), kind: SourceKind::AudioOut { uid: 0, device: Some(d) } })
-                .collect(),
-            _ => vec![],
-        };
+        let mut d = Self::empty();
+        d.select(Some(kind));
+        d
+    }
+    /// Fenster mit „Kürzlich erstellt“ öffnen.
+    pub fn recent() -> Self {
+        Self::empty()
+    }
+    fn empty() -> Self {
         Self {
-            kind,
-            choices,
+            kind: None,
+            choices: vec![],
             pick: 0,
-            name: kind.default_name().to_string(),
-            text: "Dein Text".into(),
+            name: String::new(),
+            text: "Neuer Text".into(),
             color: [40, 44, 80, 255],
-            use_existing: None,
-            existing: vec![],
+            existing_pick: None,
+            naming: false,
+            name_fresh: false,
+            visible: true,
             scene_pick: 0,
             url: String::new(),
             game_any: true,
         }
+    }
+    fn select(&mut self, kind: Option<AddKind>) {
+        self.kind = kind;
+        self.existing_pick = None;
+        self.naming = false;
+        self.pick = 0;
+        self.choices = match kind {
+            Some(AddKind::Monitor) => sources::list_monitors(),
+            Some(AddKind::Window) | Some(AddKind::Game) => sources::list_windows(),
+            Some(AddKind::Webcam) => sources::list_webcams(),
+            Some(AddKind::AppAudio) => crate::audio::app_capture::list_programs()
+                .into_iter()
+                .map(|p| Choice { label: p.clone(), kind: SourceKind::AppAudio { uid: 0, exe: p } })
+                .collect(),
+            _ => vec![],
+        };
+        if matches!(kind, Some(AddKind::AudioIn | AddKind::AudioOut)) {
+            self.pick = usize::MAX; // Standardgerät
+        }
+        self.name = kind.map(|k| k.default_name().to_string()).unwrap_or_default();
     }
 }
 
@@ -208,163 +222,157 @@ pub fn show(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
 }
 
 fn add_dialog(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
-    let Some(d) = st.add_dialog.as_mut() else { return };
-    if d.existing.is_empty() {
-        // Gleichartige Quellen aus allen Szenen (einmal je Quelle).
+    let Some(mut d) = st.add_dialog.take() else { return };
+    let d = &mut d;
+    let mut close = false;
+    let mut create: Option<(String, SourceKind)> = None;
+    let mut add_existing: Option<crate::model::Item> = None;
+    // Vorhandene Quellen (eine je Quelle), neueste zuerst.
+    let existing: Vec<crate::model::Item> = {
         let p = s.project.read();
         let mut seen = std::collections::HashSet::new();
-        d.existing = p
-            .scenes
-            .iter()
-            .flat_map(|sc| sc.items.iter())
-            .filter(|i| d.kind.matches(&i.kind) && seen.insert(i.kind.key()))
-            .cloned()
-            .collect();
-        if d.kind == AddKind::Scene {
-            let active = p.active_scene().map(|x| x.id);
-            d.scene_pick = p.scenes.iter().find(|x| Some(x.id) != active).map(|x| x.id).unwrap_or(0);
-        }
+        let mut v: Vec<crate::model::Item> =
+            p.scenes.iter().flat_map(|sc| sc.items.iter()).filter(|i| d.kind.is_none_or(|k| k.matches(&i.kind)) && seen.insert(i.kind.key())).cloned().collect();
+        v.sort_by(|a, b| b.id.cmp(&a.id));
+        v
+    };
+    if d.kind == Some(AddKind::Scene) && d.scene_pick == 0 {
+        let p = s.project.read();
+        let active = p.active_scene().map(|x| x.id);
+        d.scene_pick = p.scenes.iter().find(|x| Some(x.id) != active).map(|x| x.id).unwrap_or(0);
     }
-    let mut close = false;
-    let mut add: Option<(String, SourceKind)> = None;
-    let mut add_existing: Option<crate::model::Item> = None;
-    let scenes: Vec<(u64, String)> = s.project.read().scenes.iter().map(|x| (x.id, x.name.clone())).collect();
-    let active_scene = s.project.read().active_scene().map(|x| x.id);
-    glass_window("Quelle hinzufügen").show(ctx, |ui| {
-        ui.set_width(460.0);
-        ui.horizontal(|ui| {
-            super::icons::show(ui, d.kind.icon(), 18.0, glass::accent());
-            ui.label(RichText::new(ADD_KINDS.iter().find(|x| x.1 == d.kind).map(|x| x.0).unwrap_or("")).strong());
-        });
-        ui.add_space(6.0);
-        if !d.existing.is_empty() && d.kind != AddKind::Scene {
-            ui.horizontal(|ui| {
-                if ui.radio(d.use_existing.is_none(), "Neu erstellen").clicked() {
-                    d.use_existing = None;
-                }
-                if ui.radio(d.use_existing.is_some(), "Vorhandene hinzufügen").clicked() {
-                    d.use_existing = Some(0);
-                }
-            });
-            ui.add_space(4.0);
-        }
-        if let Some(sel) = d.use_existing.as_mut() {
-            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                for (i, it) in d.existing.iter().enumerate() {
-                    ui.radio_value(sel, i, &it.name);
-                }
-            });
-            ui.label(RichText::new("Die Quelle läuft nur einmal und erscheint in beiden Szenen.").size(11.0).color(glass::dim()));
-        } else {
-            ui.horizontal(|ui| {
-                ui.label("Name");
-                ui.text_edit_singleline(&mut d.name);
-            });
-            ui.add_space(6.0);
-            match d.kind {
-                AddKind::Monitor | AddKind::Window | AddKind::Webcam | AddKind::AudioIn | AddKind::AudioOut | AddKind::AppAudio => {
-                    if matches!(d.kind, AddKind::AudioIn | AddKind::AudioOut) {
-                        ui.radio_value(&mut d.pick, usize::MAX, "Standardgerät");
-                    }
-                    if d.choices.is_empty() {
-                        let msg = if cfg!(windows) || matches!(d.kind, AddKind::AudioIn | AddKind::AudioOut) { "Nichts gefunden." } else { "Gibt es nur unter Windows." };
-                        ui.label(RichText::new(msg).color(glass::WARN));
-                    } else {
-                        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                            for (i, c) in d.choices.iter().enumerate() {
-                                ui.radio_value(&mut d.pick, i, &c.label);
+    let screen = ctx.content_rect();
+    let size = egui::vec2((screen.width() - 80.0).clamp(560.0, 1040.0), (screen.height() - 120.0).clamp(380.0, 640.0));
+    let mut open = true;
+    glass_window("Quelle hinzufügen").open(&mut open).fixed_size(size).show(ctx, |ui| {
+        ui.horizontal_top(|ui| {
+            // --- Links: Typen
+            egui::Frame::new().fill(glass::fg(6)).corner_radius(12).inner_margin(6.0).show(ui, |ui| {
+                ui.set_width(250.0);
+                ui.set_min_height(size.y - 20.0);
+                egui::ScrollArea::vertical().id_salt("add-types").max_height(size.y - 24.0).show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        if pick_row(ui, None, "Kürzlich erstellt", d.kind.is_none()).clicked() {
+                            d.select(None);
+                        }
+                        for (label, kind) in ADD_KINDS {
+                            if pick_row(ui, Some(kind.icon()), label, d.kind == Some(*kind)).clicked() {
+                                d.select(Some(*kind));
                             }
-                        });
-                    }
-                    if ui.button("Liste aktualisieren").clicked() {
-                        let keep = d.name.clone();
-                        *d = AddDialog::new(d.kind);
-                        d.name = keep;
-                    }
-                }
-                AddKind::Game => {
-                    ui.radio_value(&mut d.game_any, true, "Beliebige Vollbild-Anwendung");
-                    ui.radio_value(&mut d.game_any, false, "Bestimmtes Fenster:");
-                    if !d.game_any {
-                        egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
-                            for (i, c) in d.choices.iter().enumerate() {
-                                ui.radio_value(&mut d.pick, i, &c.label);
-                            }
-                        });
-                    }
-                }
-                AddKind::Text => {
-                    ui.add(egui::TextEdit::multiline(&mut d.text).desired_rows(2).desired_width(f32::INFINITY));
-                }
-                AddKind::Color => {
-                    ui.horizontal(|ui| {
-                        ui.label("Farbe");
-                        ui.color_edit_button_srgba_unmultiplied(&mut d.color);
-                    });
-                }
-                AddKind::Image => {
-                    ui.label(RichText::new("Nach „Hinzufügen“ wählst du die Bilddatei aus.").color(glass::dim()));
-                }
-                AddKind::Slideshow => {
-                    ui.label(RichText::new("Nach „Hinzufügen“ wählst du Bilder aus. Ordner und weitere Bilder kannst du danach in den Eigenschaften ergänzen.").color(glass::dim()));
-                }
-                AddKind::Media | AddKind::Playlist => {
-                    ui.label(RichText::new(if d.kind == AddKind::Playlist { "Nach „Hinzufügen“ wählst du mehrere Dateien aus." } else { "Datei wählen oder eine Stream-Adresse eintragen:" }).color(glass::dim()));
-                    if d.kind == AddKind::Media {
-                        ui.add(egui::TextEdit::singleline(&mut d.url).hint_text("leer = Datei wählen · rtmp://, srt://, https://…").desired_width(f32::INFINITY));
-                    }
-                }
-                AddKind::Browser => {
-                    ui.add(egui::TextEdit::singleline(&mut d.url).hint_text("https://… (z. B. Chat, Alerts, Overlay)").desired_width(f32::INFINITY));
-                }
-                AddKind::Scene => {
-                    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                        for (id, n) in &scenes {
-                            if Some(*id) == active_scene {
-                                continue;
-                            }
-                            ui.radio_value(&mut d.scene_pick, *id, n);
                         }
                     });
-                    if scenes.len() < 2 {
-                        ui.label(RichText::new("Lege zuerst eine weitere Szene an.").color(glass::WARN));
+                });
+            });
+            ui.add_space(10.0);
+            // --- Rechts: anlegen oder vorhandene wählen
+            ui.vertical(|ui| {
+                let w = ui.available_width();
+                ui.set_width(w);
+                let title = d.kind.map(|k| ADD_KINDS.iter().find(|x| x.1 == k).map(|x| x.0).unwrap_or("")).unwrap_or("Kürzlich erstellt");
+                ui.label(RichText::new(title).strong().size(16.0));
+                ui.label(RichText::new("Wählen Sie die Quelle(n), die Sie zur aktuellen Szene hinzufügen wollen.").size(11.0).color(glass::dim()));
+                ui.add_space(6.0);
+                if let Some(kind) = d.kind {
+                    if !d.naming {
+                        let r = dashed_button(ui, &format!("+  {title}-Quelle hinzufügen"), w);
+                        if r.clicked() {
+                            d.naming = true;
+                            d.name_fresh = true;
+                            // Fortlaufender Vorschlag wie „Text 2“.
+                            let base = kind.default_name();
+                            let count = s.project.read().scenes.iter().flat_map(|sc| sc.items.iter()).filter(|i| kind.matches(&i.kind)).count();
+                            d.name = if count == 0 { base.to_string() } else { format!("{base} {}", count + 1) };
+                        }
+                    } else {
+                        egui::Frame::new().fill(glass::fg(8)).corner_radius(12).inner_margin(10.0).show(ui, |ui| {
+                            ui.set_width(w - 20.0);
+                            ui.horizontal(|ui| {
+                                ui.label("Name");
+                                let out = egui::TextEdit::singleline(&mut d.name).desired_width(240.0).show(ui);
+                                let r = out.response;
+                                if d.name_fresh {
+                                    // Wie in OBS: Vorschlag markiert, Tippen ersetzt ihn.
+                                    d.name_fresh = false;
+                                    r.request_focus();
+                                    let mut state = out.state;
+                                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(d.name.chars().count()))));
+                                    state.store(ui.ctx(), r.id);
+                                }
+                                let enter = (r.has_focus() || r.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if glass::button(ui, &st.tex, "Erstellen", Some(glass::accent()), true, 100.0).clicked() || enter {
+                                    if let Some(k) = make_kind(d, s) {
+                                        create = Some((if d.name.trim().is_empty() { kind.default_name().to_string() } else { d.name.trim().to_string() }, k));
+                                    }
+                                }
+                                if ui.button("Abbrechen").clicked() {
+                                    d.naming = false;
+                                }
+                            });
+                            if kind == AddKind::Scene {
+                                ui.label(RichText::new("Welche Szene einbetten? (später änderbar)").size(11.0).color(glass::dim()));
+                                ui.horizontal_wrapped(|ui| {
+                                    for (id, n) in s.project.read().scenes.iter().map(|x| (x.id, x.name.clone())).collect::<Vec<_>>() {
+                                        if glass::chip(ui, &n, d.scene_pick == id).clicked() {
+                                            d.scene_pick = id;
+                                        }
+                                    }
+                                });
+                            }
+                            ui.label(RichText::new("Danach öffnen sich die Eigenschaften mit Vorschau und allen Einstellungen.").size(11.0).color(glass::dim()));
+                        });
                     }
+                    ui.add_space(8.0);
                 }
-                AddKind::Clock => {
-                    ui.label(RichText::new("Uhrzeit, Countdown oder Stoppuhr. Art und Ziel stellst du danach in den Eigenschaften ein.").color(glass::dim()));
-                }
-                AddKind::Network => {
-                    ui.label(RichText::new("Signale einer Superquelle holst du am einfachsten im Panel „Superquelle“ → Empfangen.").color(glass::dim()));
-                }
-                AddKind::Test => {
-                    ui.label(RichText::new("Bewegtes Testbild zum Ausprobieren von Aufnahme und Stream.").color(glass::dim()));
-                }
-            }
-        }
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            if glass::button(ui, &st.tex, "Hinzufügen", Some(glass::accent()), true, 120.0).clicked() {
-                if let Some(i) = d.use_existing {
-                    add_existing = d.existing.get(i).cloned();
-                    close = true;
-                } else {
-                    let kind = make_kind(d, s);
-                    if let Some(k) = kind {
-                        add = Some((d.name.clone(), k));
-                        close = true;
+                // Kacheln der vorhandenen Quellen.
+                let grid_h = (size.y - 190.0).max(120.0);
+                egui::Frame::new().fill(glass::fg(5)).corner_radius(12).inner_margin(8.0).show(ui, |ui| {
+                    ui.set_width(w - 16.0);
+                    ui.set_height(grid_h);
+                    if existing.is_empty() {
+                        ui.centered_and_justified(|ui| {
+                            ui.label(RichText::new(if d.kind.is_some() { "Noch keine Quelle dieser Art vorhanden" } else { "Noch keine Quellen vorhanden" }).color(glass::dim()));
+                        });
+                        return;
                     }
-                }
-            }
-            if glass::button(ui, &st.tex, "Abbrechen", None, false, 100.0).clicked() {
-                close = true;
-            }
+                    egui::ScrollArea::vertical().id_salt("add-tiles").auto_shrink([false, false]).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+                            for it in &existing {
+                                let sel = d.existing_pick == Some(it.id);
+                                let r = tile(ui, s, st, it, sel);
+                                if r.clicked() {
+                                    d.existing_pick = Some(it.id);
+                                }
+                                if r.double_clicked() {
+                                    add_existing = Some(it.clone());
+                                }
+                            }
+                        });
+                    });
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let can = d.existing_pick.is_some();
+                    if glass::button(ui, &st.tex, "Vorhandene hinzufügen", if can { Some(glass::accent()) } else { None }, can, 190.0).clicked() && can {
+                        add_existing = existing.iter().find(|i| Some(i.id) == d.existing_pick).cloned();
+                    }
+                    ui.checkbox(&mut d.visible, "Quelle sichtbar");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if glass::button(ui, &st.tex, "Schließen", None, false, 100.0).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
         });
     });
+    let visible = d.visible;
     if let Some(src) = add_existing {
         let mut p = s.project.write();
         let mut item = src.clone();
         item.id = p.new_id();
         item.group = None;
+        item.visible = visible;
         let id = item.id;
         if let Some(sc) = p.active_scene_mut() {
             sc.items.push(item);
@@ -372,10 +380,12 @@ fn add_dialog(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
         drop(p);
         s.touch();
         st.selected_item = Some(id);
+        close = true;
     }
-    if let Some((name, kind)) = add {
+    if let Some((name, kind)) = create {
         let mut p = s.project.write();
-        let item = p.new_item(name, kind);
+        let mut item = p.new_item(name, kind);
+        item.visible = visible;
         let id = item.id;
         if let Some(sc) = p.active_scene_mut() {
             sc.items.push(item);
@@ -383,22 +393,102 @@ fn add_dialog(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
         drop(p);
         s.touch();
         st.selected_item = Some(id);
-        st.focus_tab = Some(super::Tab::Properties);
+        super::props_window::open(s, st, id, true);
+        close = true;
     }
-    if close {
-        st.add_dialog = None;
+    if !(close || !open) {
+        st.add_dialog = Some(std::mem::replace(d, AddDialog::empty()));
     }
+}
+
+/// Eintrag links in „Quelle hinzufügen“.
+fn pick_row(ui: &mut egui::Ui, icon: Option<super::icons::Icon>, label: &str, selected: bool) -> egui::Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 30.0), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        if selected {
+            ui.painter().rect_filled(rect, egui::CornerRadius::same(9), glass::with_alpha(glass::accent(), 80));
+            glass::rim(ui.painter(), rect, 9);
+        }
+        glass::liquid_hover(ui, rect, &resp, 9);
+        glass::ripple(ui, rect, &resp, 9);
+        let p = ui.painter();
+        let mut x = rect.left() + 10.0;
+        if let Some(i) = icon {
+            super::icons::paint(p, egui::Rect::from_center_size(egui::pos2(x + 7.0, rect.center().y), egui::Vec2::splat(14.0)), i, if selected { egui::Color32::WHITE } else { glass::dim() });
+            x += 24.0;
+        }
+        let g = super::panels::truncated(p, label, egui::FontId::proportional(13.0), glass::text(), rect.right() - x - 6.0);
+        p.galley(egui::pos2(x, rect.center().y - g.size().y / 2.0), g, glass::text());
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Gestrichelter Knopf „+ … hinzufügen“ wie in OBS.
+fn dashed_button(ui: &mut egui::Ui, label: &str, w: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 54.0), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        glass::liquid_hover(ui, rect, &resp, 12);
+        glass::ripple(ui, rect, &resp, 12);
+        let p = ui.painter();
+        let col = if resp.hovered() { glass::accent() } else { glass::fg(70) };
+        let r = rect.shrink(1.0);
+        let dash = |a: egui::Pos2, b: egui::Pos2| p.add(egui::Shape::dashed_line(&[a, b], egui::Stroke::new(1.2, col), 6.0, 4.0));
+        dash(r.left_top(), r.right_top());
+        dash(r.right_top(), r.right_bottom());
+        dash(r.right_bottom(), r.left_bottom());
+        dash(r.left_bottom(), r.left_top());
+        p.text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(14.0), glass::text());
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Kachel einer vorhandenen Quelle mit kleinem Vorschaubild.
+fn tile(ui: &mut egui::Ui, s: &Arc<Shared>, st: &mut UiState, it: &crate::model::Item, selected: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(170.0, 124.0), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        p.rect_filled(rect, egui::CornerRadius::same(12), if selected { glass::with_alpha(glass::accent(), 70) } else { glass::fg(10) });
+        glass::rim(p, rect, 12);
+        let img = egui::Rect::from_min_size(rect.min + egui::vec2(8.0, 8.0), egui::vec2(rect.width() - 16.0, 86.0));
+        p.rect_filled(img, egui::CornerRadius::same(8), egui::Color32::from_gray(8));
+        let frame = s.slots.lock().get(&it.id).and_then(|sl| sl.frame.lock().as_ref().map(|f| crate::shared::Preview { w: f.w, h: f.h, data: f.data.clone(), seq: f.seq }));
+        let shown = frame.filter(|f| f.w > 4).and_then(|pv| {
+            let key = u64::MAX - 50_000 - (it.id & 0xFFFF);
+            super::on_air::texture(ui.ctx(), &mut st.tex_cache, key, &pv).map(|t| (t, pv.w as f32 / pv.h.max(1) as f32))
+        });
+        let p = ui.painter();
+        match shown {
+            Some((t, aspect)) => {
+                let w = img.width().min(img.height() * aspect);
+                let r = egui::Rect::from_center_size(img.center(), egui::vec2(w, w / aspect));
+                p.image(t, r, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+            }
+            None => super::icons::paint(p, egui::Rect::from_center_size(img.center(), egui::Vec2::splat(34.0)), super::icons::for_kind(&it.kind), glass::text()),
+        }
+        let g = super::panels::truncated(p, &it.name, egui::FontId::proportional(12.5), glass::text(), rect.width() - 16.0);
+        p.galley(egui::pos2(rect.left() + 8.0, rect.bottom() - 24.0), g, glass::text());
+        glass::liquid_hover(ui, rect, &resp, 12);
+        glass::ripple(ui, rect, &resp, 12);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Baut aus den Eingaben im Dialog die neue Quelle (fragt bei Bedarf nach Dateien).
 fn make_kind(d: &AddDialog, s: &Arc<Shared>) -> Option<SourceKind> {
     use crate::model::{BrowserCfg, ClockCfg, ClockMode, GameCfg, MediaCfg, SlideCfg};
     let video: Vec<&str> = crate::sources::media::MEDIA_EXT.to_vec();
-    match d.kind {
-        AddKind::Monitor | AddKind::Window | AddKind::Webcam | AddKind::AppAudio => d.choices.get(d.pick).map(|c| c.kind.clone()),
+    let Some(kind) = d.kind else { return None };
+    match kind {
+        AddKind::Monitor | AddKind::Window | AddKind::Webcam | AddKind::AppAudio => d.choices.get(d.pick).map(|c| c.kind.clone()).or(Some(match d.kind {
+            Some(AddKind::Monitor) => SourceKind::Monitor { index: 1, cursor: true },
+            Some(AddKind::Window) => SourceKind::Window { title: String::new(), process: String::new(), cursor: true, client_area: true },
+            Some(AddKind::Webcam) => SourceKind::Webcam { index: 0, name: String::new(), res: None, fps: 0 },
+            _ => SourceKind::AppAudio { uid: 0, exe: String::new() },
+        })),
         AddKind::AudioIn | AddKind::AudioOut => {
             let dev = if d.pick == usize::MAX { None } else { d.choices.get(d.pick).and_then(|c| match &c.kind { SourceKind::AudioIn { device, .. } | SourceKind::AudioOut { device, .. } => device.clone(), _ => None }) };
-            Some(if d.kind == AddKind::AudioIn { SourceKind::AudioIn { uid: 0, device: dev } } else { SourceKind::AudioOut { uid: 0, device: dev } })
+            Some(if kind == AddKind::AudioIn { SourceKind::AudioIn { uid: 0, device: dev } } else { SourceKind::AudioOut { uid: 0, device: dev } })
         }
         AddKind::Game => {
             let window = if d.game_any {
@@ -411,28 +501,18 @@ fn make_kind(d: &AddDialog, s: &Arc<Shared>) -> Option<SourceKind> {
         AddKind::Text => Some(SourceKind::Text { text: d.text.clone(), size: 72.0, color: [255, 255, 255, 255], shadow: true, ext: Default::default() }),
         AddKind::Color => Some(SourceKind::Color { color: d.color }),
         AddKind::Test => Some(SourceKind::TestPattern),
-        AddKind::Image => rfd::FileDialog::new()
-            .add_filter("Bilder", crate::sources::slideshow::IMAGE_EXT)
-            .pick_file()
-            .map(|f| SourceKind::Image { path: f.to_string_lossy().to_string() }),
-        AddKind::Slideshow => rfd::FileDialog::new()
-            .add_filter("Bilder", crate::sources::slideshow::IMAGE_EXT)
-            .pick_files()
-            .map(|f| SourceKind::Slideshow(SlideCfg { files: f.into_iter().map(|p| p.to_string_lossy().to_string()).collect(), ..Default::default() })),
+        // Dateien wählt man wie in OBS danach in den Eigenschaften.
+        AddKind::Image => Some(SourceKind::Image { path: String::new() }),
+        AddKind::Slideshow => Some(SourceKind::Slideshow(SlideCfg::default())),
         AddKind::Media => {
+            let _ = &video;
             if crate::sources::media::is_url(d.url.trim()) {
                 Some(SourceKind::Media(MediaCfg { files: vec![d.url.trim().to_string()], restart_on_active: false, hide_at_end: false, ..Default::default() }))
             } else {
-                rfd::FileDialog::new()
-                    .add_filter("Video und Audio", &video)
-                    .pick_file()
-                    .map(|f| SourceKind::Media(MediaCfg { files: vec![f.to_string_lossy().to_string()], ..Default::default() }))
+                Some(SourceKind::Media(MediaCfg::default()))
             }
         }
-        AddKind::Playlist => rfd::FileDialog::new()
-            .add_filter("Video und Audio", &video)
-            .pick_files()
-            .map(|f| SourceKind::Media(MediaCfg { files: f.into_iter().map(|p| p.to_string_lossy().to_string()).collect(), looping: true, restart_on_active: false, ..Default::default() })),
+        AddKind::Playlist => Some(SourceKind::Media(MediaCfg { looping: true, restart_on_active: false, ..Default::default() })),
         AddKind::Browser => {
             let url = if d.url.trim().is_empty() { BrowserCfg::default().url } else { d.url.trim().to_string() };
             let (w, h) = { let p = s.project.read(); (p.settings.width.min(1920), p.settings.height.min(1080)) };

@@ -332,7 +332,21 @@ pub fn kind_properties(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState, kind: &mu
             });
         }
         SourceKind::Webcam { index, name, res, fps } => {
-            ui.label(name.as_str());
+            grid(ui, "cam-dev", |ui| {
+                ui.label("Gerät");
+                egui::ComboBox::from_id_salt("cam-pick").selected_text(if name.is_empty() { "wählen …".to_string() } else { name.clone() }).width(280.0).show_ui(ui, |ui| {
+                    for c in crate::sources::list_webcams() {
+                        if let SourceKind::Webcam { index: i, name: n, .. } = &c.kind {
+                            if ui.selectable_label(n == name, &c.label).clicked() {
+                                *index = *i;
+                                *name = n.clone();
+                            }
+                        }
+                    }
+                });
+                ui.end_row();
+            });
+            ui.label(RichText::new("Kein Bild? Die Kamera darf nicht gleichzeitig in OBS, Teams, Zoom o. Ä. offen sein. Geräte mit „(DirectShow)“ laufen über ffmpeg.").size(10.5).color(glass::dim()));
             let formats = st.cam_formats.lock().get(index).cloned();
             grid(ui, "cam-src", |ui| {
                 ui.label("Auflösung");
@@ -425,49 +439,128 @@ pub fn kind_properties(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState, kind: &mu
         }
         SourceKind::Clock(c) => {
             media_controls(ui, c.uid, &SourceKind::Clock(c.clone()));
+            glass::section_label(ui, "Vorlagen");
+            ui.horizontal_wrapped(|ui| {
+                let scenes0 = s.project.read().scenes.iter().map(|x| x.id).collect::<Vec<_>>();
+                let first_other = scenes0.first().copied().unwrap_or(0);
+                let presets: [(&str, ClockMode, u32, &str, &str); 6] = [
+                    ("Stream startet in 5 Min", ClockMode::CountdownFor, 300, "Der Stream startet in ", "Gleich geht's los!"),
+                    ("Pause 10 Min", ClockMode::CountdownFor, 600, "Weiter in ", "Weiter geht's!"),
+                    ("Countdown bis 18:00", ClockMode::CountdownTo, 0, "Beginn in ", "Jetzt live!"),
+                    ("Uhrzeit", ClockMode::Time, 0, "", ""),
+                    ("Wecker 18:00", ClockMode::Alarm, 0, "", ""),
+                    ("Stoppuhr", ClockMode::Stopwatch, 0, "", ""),
+                ];
+                for (name, mode, dur, pre, end) in presets {
+                    if glass::chip(ui, name, false).clicked() {
+                        c.mode = mode;
+                        if dur > 0 {
+                            c.duration_s = dur;
+                        }
+                        if matches!(mode, ClockMode::CountdownTo | ClockMode::Alarm) {
+                            c.until = "18:00:00".into();
+                        }
+                        c.prefix = pre.into();
+                        c.end_text = end.into();
+                        c.format.clear();
+                        if matches!(mode, ClockMode::CountdownFor | ClockMode::CountdownTo) && c.action == crate::model::ClockAction::None && first_other != 0 {
+                            // Sinnvolle Vorgabe: nach Ablauf auf die erste Szene schalten.
+                            c.action = crate::model::ClockAction::SwitchScene(first_other);
+                        }
+                    }
+                }
+            });
+            ui.add_space(4.0);
             grid(ui, "clock-src", |ui| {
                 ui.label("Art");
-                egui::ComboBox::from_id_salt("clock-mode").selected_text(c.mode.label()).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("clock-mode").selected_text(c.mode.label()).width(240.0).show_ui(ui, |ui| {
                     for m in ClockMode::ALL {
                         ui.selectable_value(&mut c.mode, m, m.label());
                     }
                 });
                 ui.end_row();
+            });
+            // Drehräder in eigener Zeile (im Raster stimmt die Zeilenhöhe sonst nicht).
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_sized([110.0, 20.0], egui::Label::new(match c.mode {
+                    ClockMode::Alarm => "Weckzeit",
+                    ClockMode::CountdownTo => "Bis Uhrzeit",
+                    ClockMode::CountdownFor => "Dauer",
+                    ClockMode::Stopwatch => "Aktion nach",
+                    ClockMode::Time => "",
+                }));
                 match c.mode {
-                    ClockMode::CountdownTo => {
-                        ui.label("Bis Uhrzeit");
-                        ui.add(egui::TextEdit::singleline(&mut c.until).hint_text("18:00").desired_width(80.0));
-                        ui.end_row();
+                    ClockMode::CountdownTo | ClockMode::Alarm => {
+                        let t = chrono::NaiveTime::parse_from_str(c.until.trim(), "%H:%M:%S").or_else(|_| chrono::NaiveTime::parse_from_str(c.until.trim(), "%H:%M")).unwrap_or_default();
+                        use chrono::Timelike;
+                        let (mut h, mut m, mut sec) = (t.hour(), t.minute(), t.second());
+                        if glass::time_drums(ui, &mut h, &mut m, &mut sec, 23) {
+                            c.until = format!("{h:02}:{m:02}:{sec:02}");
+                        }
                     }
                     ClockMode::CountdownFor => {
-                        ui.label("Dauer");
-                        let mut min = c.duration_s / 60;
-                        let mut sec = c.duration_s % 60;
-                        ui.horizontal(|ui| {
-                            ui.add(egui::DragValue::new(&mut min).range(0..=1440).suffix(" min"));
-                            ui.add(egui::DragValue::new(&mut sec).range(0..=59).suffix(" s"));
-                        });
-                        c.duration_s = min * 60 + sec;
-                        ui.end_row();
+                        let (mut h, mut m, mut sec) = (c.duration_s / 3600, (c.duration_s / 60) % 60, c.duration_s % 60);
+                        if glass::time_drums(ui, &mut h, &mut m, &mut sec, 23) {
+                            c.duration_s = h * 3600 + m * 60 + sec;
+                        }
                     }
-                    _ => {}
+                    ClockMode::Stopwatch => {
+                        let (mut h, mut m, mut sec) = (c.stopwatch_limit_s / 3600, (c.stopwatch_limit_s / 60) % 60, c.stopwatch_limit_s % 60);
+                        if glass::time_drums(ui, &mut h, &mut m, &mut sec, 23) {
+                            c.stopwatch_limit_s = h * 3600 + m * 60 + sec;
+                        }
+                    }
+                    ClockMode::Time => {}
+                }
+            });
+            ui.add_space(6.0);
+            grid(ui, "clock-src2", |ui| {
+                if c.mode != ClockMode::Time {
+                    ui.label("Am Ende");
+                    let scenes: Vec<(u64, String)> = s.project.read().scenes.iter().map(|x| (x.id, x.name.clone())).collect();
+                    let items: Vec<(u64, String)> = s.project.read().scenes.iter().flat_map(|sc| sc.items.iter().map(move |i| (i.id, format!("{} · {}", sc.name, i.name)))).collect();
+                    let cur = match &c.action {
+                        crate::model::ClockAction::SwitchScene(id) => format!("Auf Szene „{}“ schalten", scenes.iter().find(|x| x.0 == *id).map(|x| x.1.clone()).unwrap_or("?".into())),
+                        crate::model::ClockAction::ToggleItem(id) => format!("„{}“ ein/aus", items.iter().find(|x| x.0 == *id).map(|x| x.1.clone()).unwrap_or("?".into())),
+                        a => a.label().to_string(),
+                    };
+                    egui::ComboBox::from_id_salt("clock-action").selected_text(cur).width(260.0).height(400.0).show_ui(ui, |ui| {
+                        use crate::model::ClockAction as A;
+                        for a in [A::None, A::StartRecording, A::StopRecording, A::StartStream, A::StopStream] {
+                            let l = a.label();
+                            ui.selectable_value(&mut c.action, a, l);
+                        }
+                        ui.separator();
+                        ui.label(RichText::new("Auf Szene schalten").size(11.0).color(glass::dim()));
+                        for (id, n) in &scenes {
+                            ui.selectable_value(&mut c.action, A::SwitchScene(*id), format!("→ {n}"));
+                        }
+                        ui.separator();
+                        ui.label(RichText::new("Quelle ein-/ausblenden").size(11.0).color(glass::dim()));
+                        for (id, n) in &items {
+                            ui.selectable_value(&mut c.action, A::ToggleItem(*id), n);
+                        }
+                    });
+                    ui.end_row();
+                    toggle_row(ui, "Signalton beim Ablauf", &mut c.beep);
                 }
                 ui.label("Format");
-                ui.add(egui::TextEdit::singleline(&mut c.format).hint_text(if c.mode == ClockMode::Time { "%H:%M:%S" } else { "{mm}:{ss}" }).desired_width(160.0));
+                ui.add(egui::TextEdit::singleline(&mut c.format).hint_text(if matches!(c.mode, ClockMode::Time | ClockMode::Alarm) { "%H:%M:%S" } else { "{mm}:{ss}" }).desired_width(160.0));
                 ui.end_row();
                 ui.label("Davor / danach");
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut c.prefix).hint_text("Beginn in ").desired_width(110.0));
+                    ui.add(egui::TextEdit::singleline(&mut c.prefix).hint_text("Beginn in ").desired_width(130.0));
                     ui.add(egui::TextEdit::singleline(&mut c.suffix).desired_width(80.0));
                 });
                 ui.end_row();
                 if matches!(c.mode, ClockMode::CountdownTo | ClockMode::CountdownFor) {
                     ui.label("Text am Ende");
-                    ui.add(egui::TextEdit::singleline(&mut c.end_text).desired_width(200.0));
+                    ui.add(egui::TextEdit::singleline(&mut c.end_text).desired_width(220.0));
                     ui.end_row();
                 }
             });
-            ui.label(RichText::new("Uhrzeit-Format: %H Stunde, %M Minute, %S Sekunde, %d.%m.%Y Datum. Countdown: {hh} {mm} {ss}.").size(10.5).color(glass::dim()));
+            ui.label(RichText::new("Die Aktion läuft nur, wenn die Szene mit der Uhr gerade live ist. Countdown (Dauer) und Stoppuhr starten beim ersten Zeigen; „Neu starten“ setzt sie zurück. Formate: %H Stunde, %M Minute, %S Sekunde, %d.%m.%Y Datum; Countdown: {hh} {mm} {ss}.").size(10.5).color(glass::dim()));
             text_style(ui, "clock", &mut c.size, &mut c.color, &mut c.shadow, &mut c.ext);
         }
         SourceKind::Game(g) => {
@@ -546,7 +639,7 @@ pub fn kind_properties(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState, kind: &mu
                 SourceKind::AudioIn { device, .. } | SourceKind::AudioOut { device, .. } => device,
                 _ => unreachable!(),
             };
-            let list = if input { crate::audio::list_input_devices() } else { crate::audio::list_output_devices() };
+            let list = if input { crate::audio::list_input_devices() } else { crate::audio::list_desktop_devices() };
             grid(ui, "audio-src", |ui| {
                 ui.label("Gerät");
                 egui::ComboBox::from_id_salt("audio-dev").selected_text(device.clone().unwrap_or("Standard".into())).width(240.0).show_ui(ui, |ui| {

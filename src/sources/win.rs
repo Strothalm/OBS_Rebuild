@@ -397,7 +397,7 @@ pub fn start_browser(cfg: BrowserCfg, slot: Arc<SourceSlot>) -> Option<Stop> {
 
 // ---------------------------------------------------------------- Kamera / Capture-Stick
 
-pub fn start_webcam(index: u32, res: Option<(u32, u32)>, fps: u32, slot: Arc<SourceSlot>) -> Option<Stop> {
+pub fn start_webcam(index: u32, name: String, res: Option<(u32, u32)>, fps: u32, slot: Arc<SourceSlot>) -> Option<Stop> {
     use nokhwa::pixel_format::RgbAFormat;
     use nokhwa::utils::{CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType, Resolution};
 
@@ -405,39 +405,50 @@ pub fn start_webcam(index: u32, res: Option<(u32, u32)>, fps: u32, slot: Arc<Sou
     let stop2 = stop.clone();
     slot.set_status("Kamera startet …");
     std::thread::spawn(move || {
-        let (w, h) = res.unwrap_or((1920, 1080));
-        let fmt = RequestedFormat::new::<RgbAFormat>(RequestedFormatType::Closest(CameraFormat::new(
-            Resolution::new(w, h),
-            FrameFormat::MJPEG,
-            if fps == 0 { 30 } else { fps },
-        )));
-        let mut cam = match nokhwa::Camera::new(CameraIndex::Index(index), fmt) {
-            Ok(c) => c,
-            Err(e) => {
-                slot.set_status(format!("Kamera nicht verfügbar: {e}"));
-                return;
+        // 1. Versuch: Media Foundation (schnell, ohne ffmpeg). Index u32::MAX = nur über DirectShow bekannt.
+        let mut mf_ok = false;
+        if index != u32::MAX {
+            let (w, h) = res.unwrap_or((1920, 1080));
+            let fmt = RequestedFormat::new::<RgbAFormat>(RequestedFormatType::Closest(CameraFormat::new(Resolution::new(w, h), FrameFormat::MJPEG, if fps == 0 { 30 } else { fps })));
+            // Index kann sich ändern (Stick umgesteckt): passenden Namen suchen.
+            let idx = nokhwa::query(nokhwa::utils::ApiBackend::MediaFoundation)
+                .ok()
+                .and_then(|l| l.into_iter().find(|c| c.human_name() == name).and_then(|c| if let CameraIndex::Index(i) = c.index() { Some(*i) } else { None }))
+                .unwrap_or(index);
+            if let Ok(mut cam) = nokhwa::Camera::new(CameraIndex::Index(idx), fmt) {
+                if cam.open_stream().is_ok() {
+                    slot.set_status("");
+                    let mut fails = 0;
+                    while !stop2.load(Ordering::Relaxed) {
+                        match cam.frame() {
+                            Ok(buf) => {
+                                fails = 0;
+                                mf_ok = true;
+                                let r = buf.resolution();
+                                if let Ok(img) = buf.decode_image::<RgbAFormat>() {
+                                    slot.put(r.width(), r.height(), img.into_raw(), false);
+                                }
+                            }
+                            Err(e) => {
+                                fails += 1;
+                                slot.set_status(format!("Kamera-Fehler: {e}"));
+                                if !mf_ok && fails > 10 {
+                                    break; // kommt gar kein Bild: DirectShow versuchen
+                                }
+                                std::thread::sleep(Duration::from_millis(200));
+                            }
+                        }
+                    }
+                    let _ = cam.stop_stream();
+                }
             }
-        };
-        if let Err(e) = cam.open_stream() {
-            slot.set_status(format!("Kamera lässt sich nicht öffnen: {e}"));
+        }
+        if stop2.load(Ordering::Relaxed) || mf_ok {
             return;
         }
-        slot.set_status("");
-        while !stop2.load(Ordering::Relaxed) {
-            match cam.frame() {
-                Ok(buf) => {
-                    let res = buf.resolution();
-                    if let Ok(img) = buf.decode_image::<RgbAFormat>() {
-                        slot.put(res.width(), res.height(), img.into_raw(), false);
-                    }
-                }
-                Err(e) => {
-                    slot.set_status(format!("Kamera-Fehler: {e}"));
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-            }
-        }
-        let _ = cam.stop_stream();
+        // 2. Versuch: DirectShow über ffmpeg (wie OBS) – findet auch Geräte, die Media Foundation nicht kennt.
+        slot.set_status("Kamera über DirectShow …");
+        super::camera::run_ffmpeg_capture(super::camera::dshow_input(&name, res, fps), slot, stop2, name.clone());
     });
     Some(Box::new(move || stop.store(true, Ordering::Relaxed)))
 }
@@ -487,7 +498,7 @@ pub fn list_windows() -> Vec<Choice> {
 }
 
 pub fn list_webcams() -> Vec<Choice> {
-    nokhwa::query(nokhwa::utils::ApiBackend::MediaFoundation)
+    let mut v: Vec<Choice> = nokhwa::query(nokhwa::utils::ApiBackend::MediaFoundation)
         .unwrap_or_default()
         .into_iter()
         .filter_map(|c| {
@@ -498,5 +509,12 @@ pub fn list_webcams() -> Vec<Choice> {
             let name = c.human_name();
             Some(Choice { label: name.clone(), kind: SourceKind::Webcam { index, name, res: None, fps: 0 } })
         })
-        .collect()
+        .collect();
+    // Dazu alle Geräte, die nur DirectShow kennt (viele HDMI-Sticks, OBS Virtual Camera …).
+    for name in super::camera::dshow_devices().0 {
+        if !v.iter().any(|c| matches!(&c.kind, SourceKind::Webcam { name: n, .. } if *n == name)) {
+            v.push(Choice { label: format!("{name}  (DirectShow)"), kind: SourceKind::Webcam { index: u32::MAX, name, res: None, fps: 0 } });
+        }
+    }
+    v
 }

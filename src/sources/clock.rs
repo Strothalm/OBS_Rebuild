@@ -5,9 +5,31 @@ use super::text;
 use crate::model::{ClockCfg, ClockMode};
 use crate::shared::SourceSlot;
 use chrono::{Local, NaiveTime, Timelike};
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Abgelaufene Countdowns/Wecker (Kennung der Quelle). Die Oberfläche führt die Aktion aus.
+static FIRED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+pub fn take_fired() -> Vec<u64> {
+    std::mem::take(&mut *FIRED.lock())
+}
+
+/// Ist das Ende jetzt erreicht?
+pub fn finished(cfg: &ClockCfg, now: chrono::NaiveTime, elapsed: i64) -> bool {
+    match cfg.mode {
+        ClockMode::Time => false,
+        ClockMode::CountdownTo | ClockMode::Alarm => secs_until(&cfg.until, now) == 0 && parse_time(&cfg.until).is_some(),
+        ClockMode::CountdownFor => elapsed >= cfg.duration_s as i64,
+        ClockMode::Stopwatch => cfg.stopwatch_limit_s > 0 && elapsed >= cfg.stopwatch_limit_s as i64,
+    }
+}
+
+fn parse_time(s: &str) -> Option<NaiveTime> {
+    NaiveTime::parse_from_str(s.trim(), "%H:%M:%S").or_else(|_| NaiveTime::parse_from_str(s.trim(), "%H:%M")).ok()
+}
 
 /// Restzeit bzw. Laufzeit in Sekunden formatieren.
 pub fn format_span(secs: i64, format: &str) -> String {
@@ -37,7 +59,7 @@ pub fn secs_until(until: &str, now: chrono::NaiveTime) -> i64 {
 /// Der anzuzeigende Text zu einem Zeitpunkt.
 pub fn text_at(cfg: &ClockCfg, now: chrono::DateTime<Local>, elapsed: i64) -> String {
     let body = match cfg.mode {
-        ClockMode::Time => {
+        ClockMode::Time | ClockMode::Alarm => {
             let f = if cfg.format.trim().is_empty() { "%H:%M:%S" } else { cfg.format.as_str() };
             // Ungültige Formate nicht abstürzen lassen.
             let items: Vec<_> = chrono::format::StrftimeItems::new(f).collect();
@@ -77,6 +99,9 @@ pub fn start(cfg: ClockCfg, slot: Arc<SourceSlot>) -> Box<dyn FnOnce() + Send> {
             let mut started: Option<Instant> = None;
             let mut paused_at: Option<Instant> = None;
             let mut last = String::new();
+            // Aktion nur einmal je Ablauf auslösen.
+            // Uhrzeit schon vorbei beim Start: nicht sofort auslösen, erst beim nächsten Erreichen.
+            let mut fired = matches!(cfg.mode, ClockMode::CountdownTo | ClockMode::Alarm) && finished(&cfg, Local::now().time(), 0);
             while !s2.load(Ordering::Relaxed) {
                 if started.is_none() && media::is_shown(cfg.uid) {
                     started = Some(Instant::now());
@@ -106,6 +131,17 @@ pub fn start(cfg: ClockCfg, slot: Arc<SourceSlot>) -> Box<dyn FnOnce() + Send> {
                     (Some(s), None) => s.elapsed().as_secs() as i64,
                     _ => 0,
                 };
+                let done = finished(&cfg, Local::now().time(), elapsed);
+                if done && !fired {
+                    fired = true;
+                    if media::is_active(cfg.uid) {
+                        FIRED.lock().push(cfg.uid);
+                    }
+                    ctl.state.lock().ended = true;
+                } else if !done && fired {
+                    fired = false; // neu gestartet oder neuer Tag
+                    ctl.state.lock().ended = false;
+                }
                 let t = text_at(&cfg, Local::now(), elapsed);
                 if t != last {
                     match text::render_ext(&t, cfg.size, cfg.color, cfg.shadow, &cfg.ext) {
@@ -140,6 +176,14 @@ mod tests {
         let cfg = ClockCfg { mode: ClockMode::CountdownFor, duration_s: 10, prefix: "Noch ".into(), ..Default::default() };
         assert_eq!(text_at(&cfg, Local::now(), 3), "Noch 00:07");
         assert_eq!(text_at(&cfg, Local::now(), 12), cfg.end_text);
+        // Ende erkennen
+        let cd = ClockCfg { mode: ClockMode::CountdownFor, duration_s: 10, ..Default::default() };
+        assert!(!finished(&cd, now, 9));
+        assert!(finished(&cd, now, 10));
+        let alarm = ClockCfg { mode: ClockMode::Alarm, until: "17:58".into(), ..Default::default() };
+        assert!(finished(&alarm, now, 0));
+        let sw = ClockCfg { mode: ClockMode::Stopwatch, stopwatch_limit_s: 0, ..Default::default() };
+        assert!(!finished(&sw, now, 99999));
         let bad = ClockCfg { format: "%Q%".into(), ..Default::default() };
         assert!(!text_at(&bad, Local::now(), 0).is_empty());
     }

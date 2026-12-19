@@ -10,7 +10,11 @@ use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 mod win;
+#[cfg(not(windows))]
+pub mod linux;
 
+pub mod browser;
+pub mod camera;
 pub mod clock;
 pub mod media;
 pub mod slideshow;
@@ -116,16 +120,19 @@ fn start(kind: &SourceKind, slot: Arc<SourceSlot>) -> Option<Box<dyn FnOnce() + 
         #[cfg(windows)]
         SourceKind::Window { title, process, cursor, client_area } => win::start_window(title, process, cursor, client_area, slot),
         #[cfg(windows)]
-        SourceKind::Webcam { index, res, fps, .. } => win::start_webcam(index, res, fps, slot),
+        SourceKind::Webcam { index, name, res, fps } => win::start_webcam(index, name, res, fps, slot),
         #[cfg(windows)]
         SourceKind::Game(cfg) => win::start_game(cfg, slot),
-        #[cfg(windows)]
-        SourceKind::Browser(cfg) => win::start_browser(cfg, slot),
+        SourceKind::Browser(cfg) => browser::start(cfg, slot),
         #[cfg(not(windows))]
-        SourceKind::Monitor { .. } | SourceKind::Window { .. } | SourceKind::Webcam { .. } | SourceKind::Game(_) | SourceKind::Browser(_) => {
-            slot.set_status("Nur unter Windows verfügbar");
-            None
-        }
+        SourceKind::Monitor { index, cursor } => linux::start_monitor(index, cursor, slot),
+        #[cfg(not(windows))]
+        SourceKind::Window { title, process, cursor, .. } => linux::start_window(title, process, cursor, slot),
+        #[cfg(not(windows))]
+        SourceKind::Webcam { index, name, res, fps } => linux::start_webcam(index, name, res, fps, slot),
+        #[cfg(not(windows))]
+        SourceKind::Game(cfg) => linux::start_game(cfg, slot),
+
         SourceKind::Network { host, feed, code } => Some(crate::feeds::start_video(host, feed, code, slot)),
         SourceKind::Color { .. } | SourceKind::SceneRef { .. } | SourceKind::AudioIn { .. } | SourceKind::AudioOut { .. } | SourceKind::AppAudio { .. } => None,
     }
@@ -176,7 +183,7 @@ pub fn list_monitors() -> Vec<Choice> {
     }
     #[cfg(not(windows))]
     {
-        vec![]
+        linux::list_monitors()
     }
 }
 
@@ -187,7 +194,7 @@ pub fn list_windows() -> Vec<Choice> {
     }
     #[cfg(not(windows))]
     {
-        vec![]
+        linux::list_windows()
     }
 }
 
@@ -198,7 +205,7 @@ pub fn list_webcams() -> Vec<Choice> {
     }
     #[cfg(not(windows))]
     {
-        vec![]
+        linux::list_webcams()
     }
 }
 
@@ -210,7 +217,6 @@ pub fn webcam_formats(index: u32) -> Vec<(u32, u32, u32)> {
     }
     #[cfg(not(windows))]
     {
-        let _ = index;
-        vec![]
+        linux::webcam_formats(index)
     }
 }

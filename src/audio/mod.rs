@@ -2,6 +2,8 @@
 //! Pegel und Spektrum messen, mithören und an die Ausgaben weitergeben.
 
 pub mod app_capture;
+#[cfg(not(windows))]
+pub mod pulse;
 pub mod dsp;
 
 use crate::model::{Track, TrackKind};
@@ -96,6 +98,18 @@ impl Ring {
 pub fn list_input_devices() -> Vec<String> {
     let host = cpal::default_host();
     host.input_devices().map(|d| d.map(|d| d.to_string()).collect()).unwrap_or_default()
+}
+
+/// Geräte für Desktop-Audio: unter Windows die Ausgabegeräte (Loopback), unter Linux deren Monitore.
+pub fn list_desktop_devices() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        list_output_devices()
+    }
+    #[cfg(not(windows))]
+    {
+        pulse::monitors()
+    }
 }
 
 pub fn list_output_devices() -> Vec<String> {
@@ -310,6 +324,28 @@ fn run(shared: Arc<Shared>) {
                 net: None,
             });
             if matches!(t.kind, TrackKind::Media { .. }) {
+                continue;
+            }
+            // Linux: Desktop-Audio über PulseAudio/PipeWire (ALSA kennt kein Loopback).
+            #[cfg(not(windows))]
+            if let TrackKind::Desktop { device } = &t.kind {
+                if entry.net.is_none() {
+                    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let status = Arc::new(Mutex::new(String::new()));
+                    *entry.ring.lock() = Ring::new(OUT_RATE, OUT_RATE, 250.0);
+                    let ring = entry.ring.clone();
+                    pulse::start(device.clone(), stop.clone(), status.clone(), move |pcm| ring.lock().push_interleaved(pcm, 2));
+                    entry.net = Some((stop, status));
+                }
+                if let Some((_, status)) = &entry.net {
+                    let msg = status.lock().clone();
+                    let mut a = shared.audio.lock();
+                    if msg.is_empty() {
+                        a.device_errors.remove(&t.id);
+                    } else {
+                        a.device_errors.insert(t.id, msg);
+                    }
+                }
                 continue;
             }
             if let TrackKind::App { exe } = &t.kind {

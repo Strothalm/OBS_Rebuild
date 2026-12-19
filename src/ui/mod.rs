@@ -12,6 +12,7 @@ pub mod icons;
 mod on_air;
 mod settings;
 mod collections;
+mod props_window;
 mod source_props;
 mod transform;
 mod wizard;
@@ -158,6 +159,7 @@ pub struct UiState {
     pub keep_aspect: bool,
     pub prompt: Option<collections::Prompt>,
     pub show_log: bool,
+    pub props: Option<props_window::PropsWin>,
     pub wizard: Option<wizard::Wizard>,
     pub transform_clip: Option<menus::Transform>,
     /// Kamera-Formate, die gerade abgefragt wurden (Index → Liste).
@@ -320,6 +322,7 @@ impl App {
                 keep_aspect: true,
                 prompt: None,
                 show_log: false,
+                props: None,
                 wizard: None,
                 transform_clip: None,
                 cam_formats: Default::default(),
@@ -442,9 +445,45 @@ impl App {
         self.st.role_dialog = false;
         match what {
             "add" => self.st.add_dialog = Some(dialogs::AddDialog::new(dialogs::AddKind::Media)),
-            "props" => {
-                self.st.selected_item = Some(media);
-                self.st.focus_tab = Some(Tab::Properties);
+            "props" => props_window::open(&self.shared.clone(), &mut self.st, media, false),
+            "addwin" => self.st.add_dialog = Some(dialogs::AddDialog::recent()),
+            "clock" => {
+                let id = self.shared.project.read().active_scene().and_then(|sc| sc.items.iter().find(|i| i.name == "Countdown").map(|i| i.id));
+                if let Some(id) = id {
+                    props_window::open(&self.shared.clone(), &mut self.st, id, false);
+                }
+            }
+            "timer" => {
+                // Countdown 3 s in der Live-Szene, danach automatisch auf die Hauptszene.
+                let mut p = self.shared.project.write();
+                let target = p.scenes.first().map(|x| x.id).unwrap_or(0);
+                let mut it = p.new_item("Timer".into(), SourceKind::Clock(ClockCfg { mode: ClockMode::CountdownFor, duration_s: 15, action: ClockAction::SwitchScene(target), ..Default::default() }));
+                (it.x, it.y, it.w, it.h) = (100.0, 100.0, 600.0, 120.0);
+                it.fit_pending = false;
+                let a = p.active;
+                p.scenes[a].items.push(it);
+                drop(p);
+                self.shared.touch();
+            }
+            "capture" => {
+                // Echte Aufnahmequellen dieses Systems in einer eigenen Szene.
+                let html = dir.join("overlay.html");
+                let _ = std::fs::write(&html, "<html><body style='margin:0;background:#2b0a3d;color:#fff;font:48px sans-serif;display:flex;align-items:center;justify-content:center;height:100vh'>Browserquelle OK</body></html>");
+                let mut p = self.shared.project.write();
+                let sid = p.new_id();
+                let mut sc = Scene::new(sid, "Aufnahme-Test".into());
+                let mut a = |p: &mut Project, sc: &mut Scene, name: &str, kind: SourceKind, r: [f32; 4]| {
+                    let mut it = p.new_item(name.into(), kind);
+                    (it.x, it.y, it.w, it.h) = (r[0], r[1], r[2], r[3]);
+                    it.fit_pending = false;
+                    sc.items.push(it);
+                };
+                a(&mut p, &mut sc, "Bildschirm 1", SourceKind::Monitor { index: 1, cursor: true }, [0.0, 0.0, 960.0, 540.0]);
+                a(&mut p, &mut sc, "Browser", SourceKind::Browser(BrowserCfg { url: html.to_string_lossy().to_string(), width: 640, height: 360, ..Default::default() }), [980.0, 80.0, 900.0, 506.0]);
+                p.scenes.push(sc);
+                p.active = p.scenes.len() - 1;
+                drop(p);
+                self.shared.touch();
             }
             "transform" => self.st.transform_for = Some(rotated),
             "multiview" => self.st.projectors.push(Projector::Multiview),
@@ -855,7 +894,11 @@ impl App {
                     s.touch();
                 }
             }
-            A::Properties => self.st.focus_tab = Some(Tab::Properties),
+            A::Properties => {
+                if let Some(id) = sel {
+                    props_window::open(&s, &mut self.st, id, false);
+                }
+            }
             A::Filters => self.st.filters_for = sel,
             A::OnAir => self.st.on_air_window = !self.st.on_air_window,
             A::Fullscreen => {
@@ -1085,6 +1128,15 @@ impl eframe::App for App {
         glass::background(ui.painter(), full, self.st.translucent, ctx.input(|i| i.time));
         self.handle_keys(&ctx);
         self.shared.outputs.lock().reap();
+        #[cfg(not(windows))]
+        if let Some(ms) = ctx.input(|i| i.viewport().monitor_size) {
+            let ppp = ctx.pixels_per_point();
+            *crate::sources::linux::SCREEN_HINT.lock() = Some(((ms.x * ppp) as u32, (ms.y * ppp) as u32));
+        }
+        // Abgelaufene Countdowns/Wecker: eingestellte Aktion ausführen.
+        for uid in crate::sources::clock::take_fired() {
+            actions::clock_action(&self.shared, &mut self.st, uid);
+        }
 
         egui::Panel::top("titlebar").exact_size(44.0).frame(egui::Frame::NONE).show(ui, |ui| self.title_bar(ui));
         if !self.shared.alerts.list.lock().is_empty() {
@@ -1164,6 +1216,7 @@ impl eframe::App for App {
         }
         projector::show_all(&ctx, &self.shared, &mut self.st);
         filters::show(&ctx, &self.shared, &mut self.st);
+        props_window::show(&ctx, &self.shared, &mut self.st);
         transform::show(&ctx, &self.shared, &mut self.st);
         collections::show(&ctx, &self.shared, &mut self.st);
         wizard::show(&ctx, &self.shared, &mut self.st);

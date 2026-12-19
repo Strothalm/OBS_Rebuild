@@ -149,19 +149,21 @@ pub fn apply_theme(ctx: &egui::Context) {
         v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, fg(16));
         v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, dim());
         v.widgets.noninteractive.corner_radius = r;
-        for (w, bg, st) in [
-            (&mut v.widgets.inactive, 12u8, 20u8),
-            (&mut v.widgets.hovered, 22, 40),
-            (&mut v.widgets.active, 32, 60),
-            (&mut v.widgets.open, 22, 40),
+        for (w, bg, st, exp) in [
+            (&mut v.widgets.inactive, 12u8, 20u8, 0.0f32),
+            (&mut v.widgets.hovered, 24, 78, 1.0),
+            (&mut v.widgets.active, 34, 110, 0.5),
+            (&mut v.widgets.open, 24, 60, 0.0),
         ] {
             w.bg_fill = fg(bg);
             w.weak_bg_fill = fg(bg);
+            // Glasrand: beim Überfahren deutlich heller (auch für Menüeinträge).
             w.bg_stroke = Stroke::new(1.0, fg(st));
             w.fg_stroke = Stroke::new(1.5, text());
             w.corner_radius = r;
-            w.expansion = 0.0;
+            w.expansion = exp;
         }
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, lerp_color(fg(78), accent(), 0.35));
         s.spacing.item_spacing = Vec2::new(8.0, 6.0);
         s.spacing.button_padding = Vec2::new(10.0, 5.0);
         s.spacing.interact_size.y = 26.0;
@@ -247,9 +249,13 @@ pub fn button(ui: &mut Ui, tex: &Textures, label: &str, tint: Option<Color32>, a
             p.rect_filled(hl, CornerRadius::same((hl.height() / 2.0) as u8), Color32::from_white_alpha(if hov { 14 } else { 9 }));
         }
         rim(p, rect, r);
-        let pos = rect.center() - galley.size() / 2.0;
+        liquid_hover(ui, rect, &resp, r);
+        ripple(ui, rect, &resp, r);
+        // Beim Drücken minimal einsinken (Glas gibt nach).
+        let press = ui.ctx().animate_bool_with_time(resp.id.with("press"), resp.is_pointer_button_down_on(), 0.08);
+        let pos = rect.center() - galley.size() / 2.0 + Vec2::new(0.0, press * 1.0);
         let col = if active && tint.is_some() { Color32::WHITE } else { text() };
-        p.galley_with_override_text_color(pos, galley, col);
+        ui.painter().galley_with_override_text_color(pos, galley, col);
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -279,6 +285,8 @@ fn round_button(ui: &mut Ui, g: Glyph, active: bool, tint: Color32, hint: &str) 
         }
         p.rect_filled(rect, CornerRadius::same(13), bg);
         rim(p, rect, 13);
+        ripple(ui, rect, &resp, 13);
+        let p = ui.painter();
         let col = if active || resp.hovered() { Color32::WHITE } else { dim() };
         match g {
             Glyph::Icon(i) => super::icons::paint(p, Rect::from_center_size(rect.center(), Vec2::splat(15.0)), i, col),
@@ -306,6 +314,8 @@ pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
         }
         p.rect_filled(rect, CornerRadius::same(10), bg);
         rim(p, rect, 10);
+        ripple(ui, rect, &resp, 10);
+        let p = ui.painter();
         let x = lerp(rect.left() + 10.0, rect.right() - 10.0, t);
         let c = Pos2::new(x, rect.center().y);
         p.add(Shadow { offset: [0, 1], blur: 4, spread: 0, color: Color32::from_black_alpha(80) }.as_shape(Rect::from_center_size(c, Vec2::splat(15.0)), CornerRadius::same(8)));
@@ -572,4 +582,167 @@ pub fn card<R>(ui: &mut Ui, tex: &Textures, width: f32, add: impl FnOnce(&mut Ui
 
 pub fn section_label(ui: &mut Ui, text: &str) {
     ui.label(egui::RichText::new(text.to_uppercase()).size(10.5).color(dim()).strong());
+}
+
+/// Drehrad (wie beim Wecker im Handy): Ziehen oder Mausrad ändert den Wert, Klick oben/unten ±1.
+pub fn drum(ui: &mut Ui, value: &mut u32, max: u32, label: &str) -> Response {
+    // Rad plus Beschriftung darunter: beides gehört zur reservierten Fläche.
+    let (outer, mut resp) = ui.allocate_exact_size(Vec2::new(56.0, 122.0), Sense::click_and_drag());
+    let rect = Rect::from_min_size(outer.min, Vec2::new(56.0, 104.0));
+    let id = resp.id;
+    let n = max + 1;
+    // Nachkommaanteil beim Ziehen merken, damit es sich flüssig anfühlt.
+    let mut frac: f32 = ui.data(|d| d.get_temp(id).unwrap_or(0.0));
+    let mut delta = 0i64;
+    if resp.dragged() {
+        frac += -resp.drag_delta().y / 26.0;
+    }
+    if resp.hovered() {
+        let sc = ui.input(|i| i.smooth_scroll_delta.y);
+        if sc.abs() > 0.0 {
+            frac += -sc / 30.0;
+        }
+    }
+    while frac >= 1.0 {
+        delta += 1;
+        frac -= 1.0;
+    }
+    while frac <= -1.0 {
+        delta -= 1;
+        frac += 1.0;
+    }
+    if resp.drag_stopped() {
+        frac = 0.0;
+    }
+    if resp.clicked() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            delta += if p.y < rect.center().y { -1 } else { 1 };
+        }
+    }
+    if delta != 0 {
+        *value = ((*value as i64 + delta).rem_euclid(n as i64)) as u32;
+        resp.mark_changed();
+    }
+    ui.data_mut(|d| d.insert_temp(id, frac));
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(14), fg(10));
+        // Auswahlband in der Mitte (Glas).
+        let band = Rect::from_center_size(rect.center(), Vec2::new(rect.width() - 6.0, 30.0));
+        p.rect_filled(band, CornerRadius::same(9), with_alpha(accent(), 46));
+        rim(p, band, 9);
+        let clip = p.with_clip_rect(rect.shrink(2.0));
+        for k in -2i64..=2 {
+            let v = ((*value as i64 + k).rem_euclid(n as i64)) as u32;
+            let y = rect.center().y + (k as f32 - frac) * 30.0;
+            let dist = (k as f32 - frac).abs();
+            let alpha = (255.0 * (1.0 - dist * 0.42).clamp(0.0, 1.0)) as u8;
+            let size = if dist < 0.5 { 21.0 } else { 15.0 };
+            clip.text(Pos2::new(rect.center().x, y), Align2::CENTER_CENTER, format!("{v:02}"), FontId::monospace(size), with_alpha(text(), alpha));
+        }
+        rim(p, rect, 14);
+        p.text(Pos2::new(rect.center().x, outer.bottom() - 8.0), Align2::CENTER_CENTER, label, FontId::proportional(10.5), dim());
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    resp
+}
+
+/// Drei Drehräder für Stunden, Minuten, Sekunden. Rückgabe: geändert.
+pub fn time_drums(ui: &mut Ui, h: &mut u32, m: &mut u32, s: &mut u32, hours_max: u32) -> bool {
+    let mut ch = false;
+    ui.horizontal(|ui| {
+        ch |= drum(ui, h, hours_max, "Std").changed();
+        ui.label(egui::RichText::new(":").size(22.0));
+        ch |= drum(ui, m, 59, "Min").changed();
+        ui.label(egui::RichText::new(":").size(22.0));
+        ch |= drum(ui, s, 59, "Sek").changed();
+    });
+    ch
+}
+
+// ---------------------------------------------------------------- Liquid-Glass-Effekte
+
+/// Wasser-/Glas-Welle beim Klicken: ein heller Ring breitet sich vom Klickpunkt aus.
+pub fn ripple(ui: &Ui, rect: Rect, resp: &Response, radius: u8) {
+    let key = resp.id.with("ripple");
+    if resp.clicked() || resp.drag_started() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            let t = ui.input(|i| i.time);
+            ui.data_mut(|d| d.insert_temp(key, (p, t)));
+        }
+    }
+    if reduce_motion() {
+        return;
+    }
+    let Some((pos, t0)) = ui.data(|d| d.get_temp::<(Pos2, f64)>(key)) else { return };
+    let age = (ui.input(|i| i.time) - t0) as f32;
+    const LIFE: f32 = 0.55;
+    if age > LIFE {
+        ui.data_mut(|d| d.remove::<(Pos2, f64)>(key));
+        return;
+    }
+    let k = age / LIFE;
+    let ease = 1.0 - (1.0 - k).powi(3);
+    let max_r = (rect.width().max(rect.height())) * 1.1;
+    let r = 6.0 + ease * max_r;
+    let a = ((1.0 - k) * 60.0) as u8;
+    let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    p.circle_filled(pos, r, Color32::from_white_alpha(a / 2));
+    p.circle_stroke(pos, r, Stroke::new(1.5, Color32::from_white_alpha(a)));
+    // Kurzes Aufleuchten der Kante.
+    p.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.0, with_alpha(accent(), ((1.0 - k) * 140.0) as u8)), StrokeKind::Inside);
+    ui.ctx().request_repaint();
+}
+
+/// Weiches Aufleuchten beim Überfahren: Glasrand wird heller, dazu ein leichter Schein.
+pub fn liquid_hover(ui: &Ui, rect: Rect, resp: &Response, radius: u8) {
+    let t = ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.16);
+    if t <= 0.01 {
+        return;
+    }
+    let p = ui.painter();
+    if !reduce_motion() {
+        p.add(RectShape::filled(rect.expand(1.0), CornerRadius::same(radius), with_alpha(accent(), (26.0 * t) as u8)).with_blur_width(12.0 * t));
+    }
+    p.rect_filled(rect, CornerRadius::same(radius), fg((16.0 * t) as u8));
+    // Lichtkante: oben heller als unten.
+    p.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.0, fg((70.0 * t) as u8)), StrokeKind::Inside);
+    let top = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.min.y + rect.height() * 0.45));
+    p.with_clip_rect(top.intersect(p.clip_rect())).rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.0, Color32::from_white_alpha((60.0 * t) as u8)), StrokeKind::Inside);
+}
+
+/// Menüeintrag mit Symbol im Glas-Stil (Rand leuchtet beim Überfahren, Welle beim Klick).
+pub fn menu_item(ui: &mut Ui, icon: Option<super::icons::Icon>, label: &str) -> Response {
+    let w = ui.available_width().max(200.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        liquid_hover(ui, rect, &resp, 9);
+        ripple(ui, rect, &resp, 9);
+        let p = ui.painter();
+        let mut x = rect.left() + 10.0;
+        if let Some(i) = icon {
+            super::icons::paint(p, Rect::from_center_size(Pos2::new(x + 7.0, rect.center().y), Vec2::splat(14.0)), i, if resp.hovered() { accent() } else { dim() });
+            x += 24.0;
+        }
+        p.text(Pos2::new(x, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(13.0), text());
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Kleiner Glas-Chip (z. B. für Vorlagen).
+pub fn chip(ui: &mut Ui, label: &str, selected: bool) -> Response {
+    let g = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(12.0), text());
+    let (rect, resp) = ui.allocate_exact_size(g.size() + Vec2::new(22.0, 10.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let r = (rect.height() / 2.0) as u8;
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(r), if selected { with_alpha(accent(), 90) } else { fg(12) });
+        rim(p, rect, r);
+        liquid_hover(ui, rect, &resp, r);
+        ripple(ui, rect, &resp, r);
+        ui.painter().galley(rect.center() - g.size() / 2.0, g, text());
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
