@@ -198,3 +198,21 @@ pub fn delete_items(s: &Arc<Shared>, st: &mut UiState, ids: Vec<u64>) {
     let what = if names.len() == 1 { format!("die Quelle „{}“", names[0]) } else { format!("{} Quellen", names.len()) };
     ask(st, "Quelle entfernen?", &format!("Soll {what} aus dieser Szene entfernt werden?"), "Entfernen", Pending::DeleteItems(ids));
 }
+
+/// Wiederholungspuffer speichern (die letzten Sekunden als Datei).
+pub fn save_replay(s: &Arc<Shared>, st: &mut UiState) {
+    let set = s.project.read().settings.clone();
+    match crate::output::save_replay(&mut s.outputs.lock(), &set) {
+        Ok(msg) => st.toast(msg, false),
+        Err(e) => st.toast(e, true),
+    }
+}
+
+/// Aufnahme pausieren bzw. fortsetzen.
+pub fn toggle_pause(s: &Arc<Shared>, st: &mut UiState) {
+    match crate::output::toggle_pause(&mut s.outputs.lock()) {
+        Ok(true) => st.toast("Aufnahme pausiert", false),
+        Ok(false) => st.toast("Aufnahme läuft weiter", false),
+        Err(e) => st.toast(e, true),
+    }
+}

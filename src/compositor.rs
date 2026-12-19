@@ -50,6 +50,10 @@ struct Painter {
     /// Ein-/Ausblend-Zustand je Quelle: (zuletzt sichtbar, Zeitpunkt der Änderung).
     fades: HashMap<u64, (bool, Instant)>,
     orient_buf: Vec<u8>,
+    /// Alle Szenen (für „Szene als Quelle“).
+    scenes: Vec<Scene>,
+    /// Gerade gezeichnete Szenen (gegen Endlosschleifen bei verschachtelten Szenen).
+    stack: Vec<u64>,
 }
 
 impl Painter {
@@ -82,9 +86,14 @@ impl Painter {
                 && i.y + i.h >= full_h
                 && matches!(i.kind, SourceKind::Color { color } if color[3] == 255)
         });
-        if !covered {
+        let nested = !self.stack.is_empty();
+        if nested {
+            // Verschachtelte Szene: leerer Bereich bleibt durchsichtig.
+            canvas.fill(0);
+        } else if !covered {
             fill(canvas, cw, (0, 0, cw as i32, ch as i32), [0, 0, 0, 255], 1.0);
         }
+        self.stack.push(scene.id);
         for item in &scene.items {
             let fade = self.fade_factor(item, scene.item_visible(item), now);
             let (x, y, w, h) = rect_i(item, scale);
@@ -92,6 +101,21 @@ impl Painter {
                 if fade > 0.0 {
                     fill(canvas, cw, (x, y, w, h), color, item.opacity * fade);
                 }
+                continue;
+            }
+            if let SourceKind::SceneRef { scene: sid } = item.kind {
+                if item.fit_pending {
+                    self.fits.push((item.id, full_w, full_h));
+                }
+                if fade <= 0.0 || w <= 0 || h <= 0 || self.stack.contains(&sid) || self.stack.len() > 4 {
+                    continue;
+                }
+                let Some(sub) = self.scenes.iter().find(|s| s.id == sid).cloned() else { continue };
+                let sn = w as f32 / full_w;
+                let (nw, nh) = (w.max(1) as u32, ((full_h * sn).round() as i32).max(1) as u32);
+                let mut buf = vec![0u8; (nw * nh * 4) as usize];
+                self.scene(&sub, &mut buf, nw, nh, sn, now);
+                blit(canvas, cw, ch, &buf, nw, nh, x, y, item.opacity * fade, true, item.blend);
                 continue;
             }
             let Some(slot) = self.mgr.need(&item.kind) else { continue };
@@ -161,6 +185,7 @@ impl Painter {
             let e = &self.caches[&slot_key];
             blit(canvas, cw, ch, &e.data, e.w, e.h, x, y, item.opacity * fade, e.has_alpha, item.blend);
         }
+        self.stack.pop();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -201,6 +226,8 @@ fn run(shared: Arc<Shared>) {
         used: vec![],
         fades: HashMap::new(),
         orient_buf: vec![],
+        scenes: vec![],
+        stack: vec![],
     };
     let mut canvas: Vec<u8> = Vec::new();
     let mut frozen: Vec<u8> = Vec::new();
@@ -217,14 +244,18 @@ fn run(shared: Arc<Shared>) {
     let mut fps_count = 0u32;
     let mut fps_t = Instant::now();
     let mut render_acc = 0.0f32;
+    let mut ffmpeg_checked: Option<(String, Instant)> = None;
+    let mut mv_index = 0usize;
+    let mut mv_canvas: Vec<u8> = Vec::new();
 
     loop {
         let started = Instant::now();
         let now = Instant::now();
         // --- Momentaufnahme des Projekts (Lock nur kurz halten)
         let studio_id = *shared.studio_scene.lock();
-        let (cw, ch, fps, scene, suspend, other_kinds, studio_scene, settings_trans, out_size, downscale, record_dir, shares) = {
+        let (cw, ch, fps, scene, suspend, other_kinds, studio_scene, settings_trans, out_size, downscale, record_dir, shares, ffmpeg_setting) = {
             let p = shared.project.read();
+            pt.scenes.clone_from(&p.scenes);
             let s = &p.settings;
             let scene: Scene = p.active_scene().cloned().unwrap_or_else(|| Scene::new(0, String::new()));
             let other: Vec<SourceKind> = if s.suspend_hidden {
@@ -247,8 +278,26 @@ fn run(shared: Arc<Shared>) {
                 s.out.downscale,
                 s.record_dir.clone(),
                 if s.feeds.enabled { s.feeds.shares.iter().map(|x| (x.name.clone(), x.source.clone())).collect::<Vec<_>>() } else { vec![] },
+                s.ffmpeg_path.clone(),
             )
         };
+        // Medienquellen: ffmpeg suchen (im Hintergrund, nicht bei jedem Bild) und Bildrate mitteilen.
+        crate::sources::media::set_fps(fps);
+        if ffmpeg_checked.as_ref().is_none_or(|(path, at): &(String, Instant)| *path != ffmpeg_setting || at.elapsed() > Duration::from_secs(30)) {
+            ffmpeg_checked = Some((ffmpeg_setting.clone(), now));
+            let probe_settings = shared.project.read().settings.clone();
+            std::thread::spawn(move || crate::sources::media::set_ffmpeg(crate::output::find_ffmpeg(&probe_settings)));
+        }
+        // Was ist live (Programm) und was irgendwo zu sehen (auch Studio-Vorschau)?
+        {
+            let mut active = std::collections::HashSet::new();
+            collect_uids(&scene, &pt.scenes, &mut active, 0);
+            let mut shown = active.clone();
+            if let Some(st) = &studio_scene {
+                collect_uids(st, &pt.scenes, &mut shown, 0);
+            }
+            crate::sources::media::set_visibility(active, shown);
+        }
         let frame_dur = Duration::from_secs_f64(1.0 / fps as f64);
         let size = (cw * ch * 4) as usize;
         if canvas.len() != size {
@@ -320,7 +369,7 @@ fn run(shared: Arc<Shared>) {
                 }
             }
         }
-        pt.mgr.collect(!suspend);
+        pt.mgr.collect(!suspend || shared.multiview.load(Ordering::Relaxed));
         let used = std::mem::take(&mut pt.used);
         pt.caches.retain(|k, _| used.contains(k));
         *shared.slots.lock() = std::mem::take(&mut pt.slot_map);
@@ -405,6 +454,19 @@ fn run(shared: Arc<Shared>) {
             pt.shrink(&src, cw, ch, &mut thumb_buf, THUMB_W, th, ScaleFilter::Bicubic);
             canvas = src;
             put(shared.thumbs.lock().entry(scene.id).or_default(), THUMB_W, th, &mut thumb_buf);
+        }
+        // Multiview: reihum eine weitere Szene live als Miniatur zeichnen.
+        if shared.multiview.load(Ordering::Relaxed) && !pt.scenes.is_empty() {
+            mv_index = (mv_index + 1) % pt.scenes.len();
+            let sc = pt.scenes[mv_index].clone();
+            if sc.id != scene.id {
+                let tw = THUMB_W * 2;
+                let th = (ch as u64 * tw as u64 / cw as u64).max(1) as u32;
+                mv_canvas.resize((tw * th * 4) as usize, 0);
+                pt.scene(&sc, &mut mv_canvas, tw, th, tw as f32 / cw as f32, now);
+                let mut b = mv_canvas.clone();
+                put(shared.thumbs.lock().entry(sc.id).or_default(), tw, th, &mut b);
+            }
         }
         shared.request_repaint();
 
@@ -537,6 +599,26 @@ fn apply_transition(canvas: &mut [u8], frozen: &[u8], cw: u32, ch: u32, tr: &Tra
     }
 }
 
+/// Kennungen der sichtbaren Quellen einer Szene, auch in verschachtelten Szenen.
+fn collect_uids(scene: &Scene, all: &[Scene], out: &mut std::collections::HashSet<u64>, depth: u32) {
+    if depth > 4 {
+        return;
+    }
+    for it in &scene.items {
+        if !scene.item_visible(it) {
+            continue;
+        }
+        if let Some(u) = it.kind.uid() {
+            out.insert(u);
+        }
+        if let SourceKind::SceneRef { scene: sid } = it.kind {
+            if let Some(sub) = all.iter().find(|s| s.id == sid) {
+                collect_uids(sub, all, out, depth + 1);
+            }
+        }
+    }
+}
+
 fn rect_i(item: &Item, scale: f32) -> (i32, i32, i32, i32) {
     (
         (item.x * scale).round() as i32,
@@ -569,11 +651,33 @@ fn fill(canvas: &mut [u8], cw: u32, (x, y, w, h): (i32, i32, i32, i32), color: [
         let row = (yy as usize * cw as usize) * 4;
         for xx in x0..x1 {
             let i = row + xx as usize * 4;
-            for c in 0..3 {
-                canvas[i + c] = ((color[c] as u32 * a + canvas[i + c] as u32 * (256 - a)) >> 8) as u8;
-            }
+            over_px(&mut canvas[i..i + 4], [color[0], color[1], color[2]], a);
         }
     }
+}
+
+/// Farbe mit Deckkraft `a` (0–256) über ein Pixel legen. Ist das Ziel durchsichtig
+/// (verschachtelte Szene), wird die Deckkraft mitgeführt.
+#[inline]
+fn over_px(d: &mut [u8], c: [u8; 3], a: u32) {
+    let da = d[3] as u32;
+    if da >= 255 {
+        for k in 0..3 {
+            d[k] = ((c[k] as u32 * a + d[k] as u32 * (256 - a)) >> 8) as u8;
+        }
+        return;
+    }
+    // Nicht vormultipliziert: out_a = a + da·(1−a), out_c = (c·a + d·da·(1−a)) / out_a.
+    let a8 = a.min(256) * 255 / 256;
+    let rest = da * (255 - a8) / 255;
+    let out_a = a8 + rest;
+    if out_a == 0 {
+        return;
+    }
+    for k in 0..3 {
+        d[k] = ((c[k] as u32 * a8 + d[k] as u32 * rest) / out_a) as u8;
+    }
+    d[3] = out_a.min(255) as u8;
 }
 
 #[inline]
@@ -617,10 +721,8 @@ fn blit(canvas: &mut [u8], cw: u32, ch: u32, src: &[u8], sw: u32, sh: u32, x: i3
                 continue;
             }
             let a = (a + (a >> 7)).min(256);
-            for c in 0..3 {
-                let v = if mode == BlendMode::Normal { sp[c] } else { blend_px(mode, sp[c], dp[c]) };
-                dp[c] = ((v as u32 * a + dp[c] as u32 * (256 - a)) >> 8) as u8;
-            }
+            let v = if mode == BlendMode::Normal { [sp[0], sp[1], sp[2]] } else { [blend_px(mode, sp[0], dp[0]), blend_px(mode, sp[1], dp[1]), blend_px(mode, sp[2], dp[2])] };
+            over_px(dp, v, a);
         }
     }
 }

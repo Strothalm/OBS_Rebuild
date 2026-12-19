@@ -34,6 +34,12 @@ pub struct Outputs {
     pub stream: Option<Box<dyn Sink>>,
     pub rec_status: StatusRef,
     pub stream_status: StatusRef,
+    /// Aufnahme pausiert: Bild und Ton gehen nicht in die Datei, sie läuft danach lückenlos weiter.
+    pub rec_paused: bool,
+    /// Wiederholungspuffer (kurze Teile in einem Zwischenordner).
+    pub replay: Option<Box<dyn Sink>>,
+    pub replay_status: StatusRef,
+    pub replay_dir: Option<PathBuf>,
 }
 
 impl Outputs {
@@ -42,7 +48,10 @@ impl Outputs {
     }
 
     pub fn push_video(&mut self, rgba: &[u8], w: u32, h: u32, ts: Duration) {
-        if let Some(s) = self.rec.as_mut() {
+        if let Some(s) = self.rec.as_mut().filter(|_| !self.rec_paused) {
+            s.video(rgba, w, h, ts);
+        }
+        if let Some(s) = self.replay.as_mut() {
             s.video(rgba, w, h, ts);
         }
         if let Some(s) = self.stream.as_mut() {
@@ -50,7 +59,10 @@ impl Outputs {
         }
     }
     pub fn push_audio(&mut self, pcm: &[f32]) {
-        if let Some(s) = self.rec.as_mut() {
+        if let Some(s) = self.rec.as_mut().filter(|_| !self.rec_paused) {
+            s.audio(pcm);
+        }
+        if let Some(s) = self.replay.as_mut() {
             s.audio(pcm);
         }
         if let Some(s) = self.stream.as_mut() {
@@ -69,6 +81,116 @@ impl Outputs {
                 s.stop();
             }
         }
+        if self.replay.as_ref().is_some_and(|s| !s.status().lock().running) {
+            if let Some(s) = self.replay.take() {
+                s.stop();
+            }
+        }
+        if self.rec.is_none() {
+            self.rec_paused = false;
+        }
+    }
+}
+
+/// Länge eines Teils im Wiederholungspuffer (Sekunden).
+const REPLAY_SEG: u32 = 2;
+
+pub fn start_replay(out: &mut Outputs, s: &Settings) -> Result<(), String> {
+    if out.replay.is_some() {
+        return Err("Wiederholungspuffer läuft bereits".into());
+    }
+    let dir = std::env::temp_dir().join(format!("mlgrt-replay-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Zwischenordner nicht verfügbar: {e}"))?;
+    let status: StatusRef = Arc::new(Mutex::new(SinkStatus::default()));
+    let wrap = s.out.replay_s.clamp(5, 21_600) / REPLAY_SEG + 3;
+    let sink = FfmpegSink::start(s, Target::Replay(dir.clone(), wrap), status.clone(), Profile::recording(s))?;
+    out.replay_status = status;
+    out.replay = Some(Box::new(sink));
+    out.replay_dir = Some(dir);
+    Ok(())
+}
+
+pub fn stop_replay(out: &mut Outputs) {
+    if let Some(s) = out.replay.take() {
+        s.stop();
+    }
+}
+
+/// Die letzten Sekunden des Puffers als MP4 in den Aufnahmeordner schreiben (im Hintergrund).
+pub fn save_replay(out: &mut Outputs, s: &Settings) -> Result<String, String> {
+    if out.replay.is_none() {
+        return Err("Wiederholungspuffer läuft nicht (Steuerung → Wiederholungspuffer starten)".into());
+    }
+    let dir = out.replay_dir.clone().ok_or("Kein Zwischenordner")?;
+    let ffmpeg = find_ffmpeg(s).ok_or("ffmpeg fehlt")?;
+    let mut parts: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "ts"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    if parts.is_empty() {
+        return Err("Noch nichts im Puffer – kurz warten".into());
+    }
+    parts.sort();
+    let need = (s.out.replay_s / REPLAY_SEG + 1) as usize;
+    let take: Vec<PathBuf> = parts.iter().rev().take(need).rev().map(|(_, p)| p.clone()).collect();
+    // Teile kopieren, damit der Puffer sie währenddessen überschreiben darf.
+    let work = dir.join(format!("save-{}", timestamp()));
+    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let mut copies = vec![];
+    for (i, p) in take.iter().enumerate() {
+        let dst = work.join(format!("{i:04}.ts"));
+        if std::fs::copy(p, &dst).is_ok() {
+            copies.push(dst);
+        }
+    }
+    let rec_dir = PathBuf::from(&s.record_dir);
+    std::fs::create_dir_all(&rec_dir).map_err(|e| format!("Aufnahmeordner nicht verfügbar: {e}"))?;
+    let target = rec_dir.join(format!("Wiederholung {}.mp4", timestamp()));
+    let t2 = target.clone();
+    std::thread::spawn(move || {
+        let list = copies.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>().join("|");
+        let mut c = Command::new(&ffmpeg);
+        c.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(format!("concat:{list}"))
+            .args(["-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart"])
+            .arg(&t2)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        no_window(&mut c);
+        let _ = c.status();
+        let _ = std::fs::remove_dir_all(&work);
+    });
+    Ok(format!("Wiederholung gespeichert: {}", target.display()))
+}
+
+/// Aufnahme pausieren/fortsetzen. Rückgabe: jetzt pausiert?
+pub fn toggle_pause(out: &mut Outputs) -> Result<bool, String> {
+    if out.rec.is_none() {
+        return Err("Es läuft keine Aufnahme".into());
+    }
+    out.rec_paused = !out.rec_paused;
+    Ok(out.rec_paused)
+}
+
+/// MKV-, FLV- oder TS-Aufnahme ohne neu zu kodieren in MP4 umwandeln (wie „Remuxen“ in OBS).
+pub fn remux(ffmpeg: &std::path::Path, input: &std::path::Path) -> Result<PathBuf, String> {
+    let out = input.with_extension("mp4");
+    let out = if out == input { input.with_file_name(format!("{} (remux).mp4", input.file_stem().unwrap_or_default().to_string_lossy())) } else { out };
+    if out.exists() {
+        return Err(format!("{} gibt es schon", out.display()));
+    }
+    let mut c = Command::new(ffmpeg);
+    c.args(["-hide_banner", "-loglevel", "error", "-y", "-i"]).arg(input).args(["-map", "0", "-c", "copy", "-movflags", "+faststart"]).arg(&out).stdout(Stdio::null()).stderr(Stdio::piped());
+    no_window(&mut c);
+    let o = c.output().map_err(|e| e.to_string())?;
+    if o.status.success() {
+        Ok(out)
+    } else {
+        let _ = std::fs::remove_file(&out);
+        Err(String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("Remuxen fehlgeschlagen").to_string())
     }
 }
 
@@ -233,7 +355,7 @@ pub fn find_ffmpeg(s: &Settings) -> Option<PathBuf> {
     })
 }
 
-fn no_window(c: &mut Command) {
+pub(crate) fn no_window(c: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -410,6 +532,8 @@ impl Profile {
 
 pub enum Target {
     File(PathBuf),
+    /// Wiederholungspuffer: Ordner und Anzahl der Teile im Ring.
+    Replay(PathBuf, u32),
     /// Ein oder mehrere Stream-Ziele (mehrere = Multistream über den tee-Muxer).
     Stream(Vec<String>),
 }
@@ -486,6 +610,15 @@ impl FfmpegSink {
                     args.push(p.to_string_lossy().to_string());
                     p.to_string_lossy().to_string()
                 }
+            }
+            Target::Replay(dir, wrap) => {
+                let seg = REPLAY_SEG.to_string();
+                if profile.with_video {
+                    args.extend(sv(&["-force_key_frames", &format!("expr:gte(t,n_forced*{seg})")]));
+                }
+                args.extend(sv(&["-f", "segment", "-segment_time", &seg, "-segment_wrap", &wrap.to_string(), "-segment_format", "mpegts"]));
+                args.push(dir.join("replay%03d.ts").to_string_lossy().to_string());
+                "Wiederholungspuffer".to_string()
             }
             Target::Stream(urls) => {
                 if urls.len() == 1 {

@@ -598,9 +598,149 @@ impl Limiter {
     }
 }
 
+/// Zusätzliche OBS-Bausteine je Spur: Verstärkung, Polarität, Expander, Limiter,
+/// Balance, Mono und Synchronisationsversatz.
+pub struct TrackExtra {
+    exp_env: f32,
+    exp_gain: f32,
+    lim_gain: f32,
+    delay: std::collections::VecDeque<f32>,
+}
+
+impl Default for TrackExtra {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TrackExtra {
+    pub fn new() -> Self {
+        Self { exp_env: 0.0, exp_gain: 1.0, lim_gain: 1.0, delay: std::collections::VecDeque::new() }
+    }
+
+    /// Vor den Effekten: Verstärkung und Polarität.
+    pub fn pre(&mut self, fx: &Fx, data: &mut [f32]) {
+        let g = 10f32.powf(fx.gain_db.clamp(-30.0, 30.0) / 20.0) * if fx.invert { -1.0 } else { 1.0 };
+        if (g - 1.0).abs() > 1e-6 {
+            for v in data.iter_mut() {
+                *v *= g;
+            }
+        }
+    }
+
+    /// Nach den Effekten: Expander und Limiter.
+    pub fn dynamics(&mut self, fx: &Fx, data: &mut [f32]) {
+        if fx.expander.enabled {
+            let e = &fx.expander;
+            let att = 1.0 - (-1.0 / (e.attack_ms.max(0.1) * 0.001 * RATE)).exp();
+            let rel = 1.0 - (-1.0 / (e.release_ms.max(1.0) * 0.001 * RATE)).exp();
+            let thr = e.threshold_db;
+            let ratio = e.ratio.max(1.0);
+            for fr in data.chunks_exact_mut(2) {
+                let x = fr[0].abs().max(fr[1].abs());
+                let c = if x > self.exp_env { att } else { rel };
+                self.exp_env += (x - self.exp_env) * c;
+                let db = 20.0 * self.exp_env.max(1e-9).log10();
+                // Unter der Schwelle: jeder dB weniger wird mit dem Verhältnis vervielfacht.
+                let target_db = if db < thr { (db - thr) * (ratio - 1.0) } else { 0.0 };
+                let target = 10f32.powf(target_db.max(-80.0) / 20.0);
+                self.exp_gain += (target - self.exp_gain) * if target < self.exp_gain { att } else { rel };
+                fr[0] *= self.exp_gain;
+                fr[1] *= self.exp_gain;
+            }
+        }
+        if fx.limiter.enabled {
+            let ceiling = 10f32.powf(fx.limiter.threshold_db.min(0.0) / 20.0);
+            let rel = 1.0 - (-1.0 / (fx.limiter.release_ms.max(1.0) * 0.001 * RATE)).exp();
+            for fr in data.chunks_exact_mut(2) {
+                let peak = fr[0].abs().max(fr[1].abs());
+                if peak * self.lim_gain > ceiling {
+                    self.lim_gain = ceiling / peak.max(1e-9);
+                } else {
+                    self.lim_gain += (1.0 - self.lim_gain) * rel;
+                }
+                fr[0] *= self.lim_gain;
+                fr[1] *= self.lim_gain;
+            }
+        }
+    }
+
+    /// Mono, Balance und Versatz (am Ende der Kette).
+    pub fn place(&mut self, mono: bool, balance: f32, sync_ms: u32, data: &mut [f32]) {
+        let b = balance.clamp(-1.0, 1.0);
+        let (gl, gr) = ((1.0 - b).min(1.0), (1.0 + b).min(1.0));
+        for fr in data.chunks_exact_mut(2) {
+            if mono {
+                let m = (fr[0] + fr[1]) * 0.5;
+                fr[0] = m;
+                fr[1] = m;
+            }
+            fr[0] *= gl;
+            fr[1] *= gr;
+        }
+        let want = (sync_ms.min(20_000) as f32 * 0.001 * RATE) as usize * 2;
+        if want == 0 {
+            self.delay.clear();
+            return;
+        }
+        // Verzögerungsleitung: auf die gewünschte Länge bringen, dann durchschieben.
+        while self.delay.len() < want {
+            self.delay.push_back(0.0);
+        }
+        while self.delay.len() > want {
+            self.delay.pop_front();
+        }
+        for v in data.iter_mut() {
+            self.delay.push_back(*v);
+            *v = self.delay.pop_front().unwrap_or(0.0);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extra_balance_mono_delay() {
+        let mut x = TrackExtra::new();
+        let mut d = vec![1.0, 0.0, 1.0, 0.0];
+        x.place(true, 0.0, 0, &mut d);
+        assert_eq!(d, vec![0.5, 0.5, 0.5, 0.5]);
+        let mut d = vec![1.0, 1.0];
+        x.place(false, -1.0, 0, &mut d);
+        assert_eq!(d, vec![1.0, 0.0]);
+        // 1 ms Versatz = 48 Frames Stille vorneweg.
+        let mut x = TrackExtra::new();
+        let mut d = vec![1.0f32; 200];
+        x.place(false, 0.0, 1, &mut d);
+        assert!(d[..96].iter().all(|v| *v == 0.0));
+        assert!(d[96..].iter().all(|v| *v == 1.0));
+    }
+
+    #[test]
+    fn extra_gain_invert_limiter_expander() {
+        let mut fx = Fx::default();
+        fx.gain_db = 6.0206;
+        fx.invert = true;
+        let mut x = TrackExtra::new();
+        let mut d = vec![0.25, 0.25];
+        x.pre(&fx, &mut d);
+        assert!((d[0] + 0.5).abs() < 1e-3);
+        fx.limiter.enabled = true;
+        fx.limiter.threshold_db = -6.0;
+        let mut d: Vec<f32> = sine(440.0, 4800).iter().map(|v| v * 2.0).collect();
+        x.dynamics(&fx, &mut d);
+        assert!(d.iter().fold(0.0f32, |a, b| a.max(b.abs())) <= 0.502);
+        // Expander senkt leises Rauschen deutlich ab.
+        let mut fx = Fx::default();
+        fx.expander.enabled = true;
+        let mut x = TrackExtra::new();
+        let mut d: Vec<f32> = sine(440.0, 48_00).iter().map(|v| v * 0.002).collect();
+        x.dynamics(&fx, &mut d);
+        let tail = d[d.len() - 400..].iter().fold(0.0f32, |a, b| a.max(b.abs()));
+        assert!(tail < 0.0005, "{tail}");
+    }
 
     fn sine(freq: f32, frames: usize) -> Vec<f32> {
         (0..frames).flat_map(|i| {

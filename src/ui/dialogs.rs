@@ -8,26 +8,128 @@ use crate::sources::{self, Choice};
 use egui::RichText;
 use std::sync::Arc;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum AddKind {
-    Monitor,
-    Window,
-    Webcam,
+    AudioOut,
+    AudioIn,
     Image,
-    Text,
+    Slideshow,
+    Browser,
     Color,
+    Window,
+    Media,
+    Playlist,
+    Monitor,
+    Scene,
+    Game,
+    Text,
+    Clock,
+    Webcam,
+    Network,
     Test,
 }
 
+/// Wie in OBS alphabetisch; eigene Zusätze am Ende.
 pub const ADD_KINDS: &[(&str, AddKind)] = &[
-    ("Bildschirm", AddKind::Monitor),
-    ("Fenster", AddKind::Window),
-    ("Kamera", AddKind::Webcam),
+    ("Audioausgabeaufnahme", AddKind::AudioOut),
+    ("Audioeingabeaufnahme", AddKind::AudioIn),
     ("Bild", AddKind::Image),
+    ("Bilder-Diashow", AddKind::Slideshow),
+    ("Bildschirmaufnahme", AddKind::Monitor),
+    ("Browser", AddKind::Browser),
+    ("Farbquelle", AddKind::Color),
+    ("Fensteraufnahme", AddKind::Window),
+    ("Medienquelle", AddKind::Media),
+    ("Spielaufnahme", AddKind::Game),
+    ("Szene", AddKind::Scene),
     ("Text", AddKind::Text),
-    ("Farbfläche", AddKind::Color),
+    ("Uhr / Countdown", AddKind::Clock),
+    ("Videoaufnahmegerät (Kamera, HDMI-Stick)", AddKind::Webcam),
+    ("Wiedergabeliste (wie VLC-Quelle)", AddKind::Playlist),
+    ("Superquelle (Netzwerk)", AddKind::Network),
     ("Testbild", AddKind::Test),
 ];
+
+impl AddKind {
+    pub fn default_name(&self) -> &'static str {
+        match self {
+            AddKind::AudioOut => "Audioausgabe",
+            AddKind::AudioIn => "Audioeingabe",
+            AddKind::Image => "Bild",
+            AddKind::Slideshow => "Diashow",
+            AddKind::Browser => "Browser",
+            AddKind::Color => "Farbquelle",
+            AddKind::Window => "Fenster",
+            AddKind::Media => "Medienquelle",
+            AddKind::Playlist => "Wiedergabeliste",
+            AddKind::Monitor => "Bildschirm",
+            AddKind::Scene => "Szene",
+            AddKind::Game => "Spiel",
+            AddKind::Text => "Text",
+            AddKind::Clock => "Countdown",
+            AddKind::Webcam => "Kamera",
+            AddKind::Network => "Superquelle",
+            AddKind::Test => "Testbild",
+        }
+    }
+    pub fn icon(&self) -> super::icons::Icon {
+        use super::icons::Icon;
+        match self {
+            AddKind::AudioOut => Icon::Speaker,
+            AddKind::AudioIn => Icon::Mic,
+            AddKind::Image => Icon::Image,
+            AddKind::Slideshow => Icon::Slides,
+            AddKind::Browser => Icon::Globe,
+            AddKind::Color => Icon::Color,
+            AddKind::Window => Icon::Window,
+            AddKind::Media | AddKind::Playlist => Icon::Film,
+            AddKind::Monitor => Icon::Monitor,
+            AddKind::Scene => Icon::Layers,
+            AddKind::Game => Icon::Gamepad,
+            AddKind::Text => Icon::Text,
+            AddKind::Clock => Icon::Clock,
+            AddKind::Webcam => Icon::Camera,
+            AddKind::Network => Icon::Link,
+            AddKind::Test => Icon::Pattern,
+        }
+    }
+    /// Passt eine vorhandene Quelle zu diesem Typ (für „Vorhandene hinzufügen“)?
+    fn matches(&self, k: &SourceKind) -> bool {
+        matches!(
+            (self, k),
+            (AddKind::AudioOut, SourceKind::AudioOut { .. })
+                | (AddKind::AudioIn, SourceKind::AudioIn { .. })
+                | (AddKind::Image, SourceKind::Image { .. })
+                | (AddKind::Slideshow, SourceKind::Slideshow(_))
+                | (AddKind::Browser, SourceKind::Browser(_))
+                | (AddKind::Color, SourceKind::Color { .. })
+                | (AddKind::Window, SourceKind::Window { .. })
+                | (AddKind::Media | AddKind::Playlist, SourceKind::Media(_))
+                | (AddKind::Monitor, SourceKind::Monitor { .. })
+                | (AddKind::Game, SourceKind::Game(_))
+                | (AddKind::Text, SourceKind::Text { .. })
+                | (AddKind::Clock, SourceKind::Clock(_))
+                | (AddKind::Webcam, SourceKind::Webcam { .. })
+                | (AddKind::Network, SourceKind::Network { .. })
+                | (AddKind::Test, SourceKind::TestPattern)
+        )
+    }
+}
+
+/// Einträge für das Menü „Quelle hinzufügen“.
+pub fn add_menu(ui: &mut egui::Ui, st: &mut UiState) {
+    ui.set_min_width(250.0);
+    for (label, kind) in ADD_KINDS {
+        let r = ui.horizontal(|ui| {
+            super::icons::show(ui, kind.icon(), 14.0, glass::dim());
+            ui.add(egui::Button::new(*label).frame(false))
+        });
+        if r.inner.clicked() {
+            st.add_dialog = Some(AddDialog::new(*kind));
+            ui.close();
+        }
+    }
+}
 
 pub struct AddDialog {
     kind: AddKind,
@@ -36,27 +138,43 @@ pub struct AddDialog {
     name: String,
     text: String,
     color: [u8; 4],
+    /// Vorhandene Quelle verwenden (Index in `existing`).
+    use_existing: Option<usize>,
+    existing: Vec<crate::model::Item>,
+    scene_pick: u64,
+    url: String,
+    game_any: bool,
 }
 
 impl AddDialog {
     pub fn new(kind: AddKind) -> Self {
         let choices = match kind {
             AddKind::Monitor => sources::list_monitors(),
-            AddKind::Window => sources::list_windows(),
+            AddKind::Window | AddKind::Game => sources::list_windows(),
             AddKind::Webcam => sources::list_webcams(),
+            AddKind::AudioIn => crate::audio::list_input_devices()
+                .into_iter()
+                .map(|d| Choice { label: d.clone(), kind: SourceKind::AudioIn { uid: 0, device: Some(d) } })
+                .collect(),
+            AddKind::AudioOut => crate::audio::list_output_devices()
+                .into_iter()
+                .map(|d| Choice { label: d.clone(), kind: SourceKind::AudioOut { uid: 0, device: Some(d) } })
+                .collect(),
             _ => vec![],
         };
-        let name = match kind {
-            AddKind::Monitor => "Bildschirm",
-            AddKind::Window => "Fenster",
-            AddKind::Webcam => "Kamera",
-            AddKind::Image => "Bild",
-            AddKind::Text => "Text",
-            AddKind::Color => "Farbfläche",
-            AddKind::Test => "Testbild",
+        Self {
+            kind,
+            choices,
+            pick: 0,
+            name: kind.default_name().to_string(),
+            text: "Dein Text".into(),
+            color: [40, 44, 80, 255],
+            use_existing: None,
+            existing: vec![],
+            scene_pick: 0,
+            url: String::new(),
+            game_any: true,
         }
-        .to_string();
-        Self { kind, choices, pick: 0, name, text: "Dein Text".into(), color: [40, 44, 80, 255] }
     }
 }
 
@@ -82,65 +200,150 @@ pub fn show(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
 
 fn add_dialog(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
     let Some(d) = st.add_dialog.as_mut() else { return };
+    if d.existing.is_empty() {
+        // Gleichartige Quellen aus allen Szenen (einmal je Quelle).
+        let p = s.project.read();
+        let mut seen = std::collections::HashSet::new();
+        d.existing = p
+            .scenes
+            .iter()
+            .flat_map(|sc| sc.items.iter())
+            .filter(|i| d.kind.matches(&i.kind) && seen.insert(i.kind.key()))
+            .cloned()
+            .collect();
+        if d.kind == AddKind::Scene {
+            let active = p.active_scene().map(|x| x.id);
+            d.scene_pick = p.scenes.iter().find(|x| Some(x.id) != active).map(|x| x.id).unwrap_or(0);
+        }
+    }
     let mut close = false;
     let mut add: Option<(String, SourceKind)> = None;
+    let mut add_existing: Option<crate::model::Item> = None;
+    let scenes: Vec<(u64, String)> = s.project.read().scenes.iter().map(|x| (x.id, x.name.clone())).collect();
+    let active_scene = s.project.read().active_scene().map(|x| x.id);
     glass_window("Quelle hinzufügen").show(ctx, |ui| {
-        ui.set_width(440.0);
+        ui.set_width(460.0);
         ui.horizontal(|ui| {
-            ui.label("Name");
-            ui.text_edit_singleline(&mut d.name);
+            super::icons::show(ui, d.kind.icon(), 18.0, glass::accent());
+            ui.label(RichText::new(ADD_KINDS.iter().find(|x| x.1 == d.kind).map(|x| x.0).unwrap_or("")).strong());
         });
         ui.add_space(6.0);
-        match d.kind {
-            AddKind::Monitor | AddKind::Window | AddKind::Webcam => {
-                if d.choices.is_empty() {
-                    let msg = if cfg!(windows) { "Nichts gefunden." } else { "Bildschirm-, Fenster- und Kameraaufnahme gibt es nur unter Windows." };
-                    ui.label(RichText::new(msg).color(glass::WARN));
-                } else {
-                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                        for (i, c) in d.choices.iter().enumerate() {
-                            ui.radio_value(&mut d.pick, i, &c.label);
-                        }
+        if !d.existing.is_empty() && d.kind != AddKind::Scene {
+            ui.horizontal(|ui| {
+                if ui.radio(d.use_existing.is_none(), "Neu erstellen").clicked() {
+                    d.use_existing = None;
+                }
+                if ui.radio(d.use_existing.is_some(), "Vorhandene hinzufügen").clicked() {
+                    d.use_existing = Some(0);
+                }
+            });
+            ui.add_space(4.0);
+        }
+        if let Some(sel) = d.use_existing.as_mut() {
+            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                for (i, it) in d.existing.iter().enumerate() {
+                    ui.radio_value(sel, i, &it.name);
+                }
+            });
+            ui.label(RichText::new("Die Quelle läuft nur einmal und erscheint in beiden Szenen.").size(11.0).color(glass::dim()));
+        } else {
+            ui.horizontal(|ui| {
+                ui.label("Name");
+                ui.text_edit_singleline(&mut d.name);
+            });
+            ui.add_space(6.0);
+            match d.kind {
+                AddKind::Monitor | AddKind::Window | AddKind::Webcam | AddKind::AudioIn | AddKind::AudioOut => {
+                    if matches!(d.kind, AddKind::AudioIn | AddKind::AudioOut) {
+                        ui.radio_value(&mut d.pick, usize::MAX, "Standardgerät");
+                    }
+                    if d.choices.is_empty() {
+                        let msg = if cfg!(windows) || matches!(d.kind, AddKind::AudioIn | AddKind::AudioOut) { "Nichts gefunden." } else { "Gibt es nur unter Windows." };
+                        ui.label(RichText::new(msg).color(glass::WARN));
+                    } else {
+                        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                            for (i, c) in d.choices.iter().enumerate() {
+                                ui.radio_value(&mut d.pick, i, &c.label);
+                            }
+                        });
+                    }
+                    if ui.button("Liste aktualisieren").clicked() {
+                        let keep = d.name.clone();
+                        *d = AddDialog::new(d.kind);
+                        d.name = keep;
+                    }
+                }
+                AddKind::Game => {
+                    ui.radio_value(&mut d.game_any, true, "Beliebige Vollbild-Anwendung");
+                    ui.radio_value(&mut d.game_any, false, "Bestimmtes Fenster:");
+                    if !d.game_any {
+                        egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                            for (i, c) in d.choices.iter().enumerate() {
+                                ui.radio_value(&mut d.pick, i, &c.label);
+                            }
+                        });
+                    }
+                }
+                AddKind::Text => {
+                    ui.add(egui::TextEdit::multiline(&mut d.text).desired_rows(2).desired_width(f32::INFINITY));
+                }
+                AddKind::Color => {
+                    ui.horizontal(|ui| {
+                        ui.label("Farbe");
+                        ui.color_edit_button_srgba_unmultiplied(&mut d.color);
                     });
                 }
-                if ui.button("Liste aktualisieren").clicked() {
-                    let keep = d.name.clone();
-                    *d = AddDialog::new(d.kind);
-                    d.name = keep;
+                AddKind::Image => {
+                    ui.label(RichText::new("Nach „Hinzufügen“ wählst du die Bilddatei aus.").color(glass::dim()));
                 }
-            }
-            AddKind::Text => {
-                ui.add(egui::TextEdit::multiline(&mut d.text).desired_rows(2).desired_width(f32::INFINITY));
-            }
-            AddKind::Color => {
-                ui.horizontal(|ui| {
-                    ui.label("Farbe");
-                    ui.color_edit_button_srgba_unmultiplied(&mut d.color);
-                });
-            }
-            AddKind::Image => {
-                ui.label(RichText::new("Nach „Hinzufügen“ wählst du die Bilddatei aus.").color(glass::dim()));
-            }
-            AddKind::Test => {
-                ui.label(RichText::new("Bewegtes Testbild zum Ausprobieren von Aufnahme und Stream.").color(glass::dim()));
+                AddKind::Slideshow => {
+                    ui.label(RichText::new("Nach „Hinzufügen“ wählst du Bilder aus. Ordner und weitere Bilder kannst du danach in den Eigenschaften ergänzen.").color(glass::dim()));
+                }
+                AddKind::Media | AddKind::Playlist => {
+                    ui.label(RichText::new(if d.kind == AddKind::Playlist { "Nach „Hinzufügen“ wählst du mehrere Dateien aus." } else { "Datei wählen oder eine Stream-Adresse eintragen:" }).color(glass::dim()));
+                    if d.kind == AddKind::Media {
+                        ui.add(egui::TextEdit::singleline(&mut d.url).hint_text("leer = Datei wählen · rtmp://, srt://, https://…").desired_width(f32::INFINITY));
+                    }
+                }
+                AddKind::Browser => {
+                    ui.add(egui::TextEdit::singleline(&mut d.url).hint_text("https://… (z. B. Chat, Alerts, Overlay)").desired_width(f32::INFINITY));
+                }
+                AddKind::Scene => {
+                    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                        for (id, n) in &scenes {
+                            if Some(*id) == active_scene {
+                                continue;
+                            }
+                            ui.radio_value(&mut d.scene_pick, *id, n);
+                        }
+                    });
+                    if scenes.len() < 2 {
+                        ui.label(RichText::new("Lege zuerst eine weitere Szene an.").color(glass::WARN));
+                    }
+                }
+                AddKind::Clock => {
+                    ui.label(RichText::new("Uhrzeit, Countdown oder Stoppuhr. Art und Ziel stellst du danach in den Eigenschaften ein.").color(glass::dim()));
+                }
+                AddKind::Network => {
+                    ui.label(RichText::new("Signale einer Superquelle holst du am einfachsten im Panel „Superquelle“ → Empfangen.").color(glass::dim()));
+                }
+                AddKind::Test => {
+                    ui.label(RichText::new("Bewegtes Testbild zum Ausprobieren von Aufnahme und Stream.").color(glass::dim()));
+                }
             }
         }
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             if glass::button(ui, &st.tex, "Hinzufügen", Some(glass::accent()), true, 120.0).clicked() {
-                let kind = match d.kind {
-                    AddKind::Monitor | AddKind::Window | AddKind::Webcam => d.choices.get(d.pick).map(|c| c.kind.clone()),
-                    AddKind::Text => Some(SourceKind::Text { text: d.text.clone(), size: 72.0, color: [255, 255, 255, 255], shadow: true }),
-                    AddKind::Color => Some(SourceKind::Color { color: d.color }),
-                    AddKind::Test => Some(SourceKind::TestPattern),
-                    AddKind::Image => rfd::FileDialog::new()
-                        .add_filter("Bilder", &["png", "jpg", "jpeg"])
-                        .pick_file()
-                        .map(|f| SourceKind::Image { path: f.to_string_lossy().to_string() }),
-                };
-                if let Some(k) = kind {
-                    add = Some((d.name.clone(), k));
+                if let Some(i) = d.use_existing {
+                    add_existing = d.existing.get(i).cloned();
                     close = true;
+                } else {
+                    let kind = make_kind(d, s);
+                    if let Some(k) = kind {
+                        add = Some((d.name.clone(), k));
+                        close = true;
+                    }
                 }
             }
             if glass::button(ui, &st.tex, "Abbrechen", None, false, 100.0).clicked() {
@@ -148,6 +351,19 @@ fn add_dialog(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
             }
         });
     });
+    if let Some(src) = add_existing {
+        let mut p = s.project.write();
+        let mut item = src.clone();
+        item.id = p.new_id();
+        item.group = None;
+        let id = item.id;
+        if let Some(sc) = p.active_scene_mut() {
+            sc.items.push(item);
+        }
+        drop(p);
+        s.touch();
+        st.selected_item = Some(id);
+    }
     if let Some((name, kind)) = add {
         let mut p = s.project.write();
         let item = p.new_item(name, kind);
@@ -158,9 +374,64 @@ fn add_dialog(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
         drop(p);
         s.touch();
         st.selected_item = Some(id);
+        st.focus_tab = Some(super::Tab::Properties);
     }
     if close {
         st.add_dialog = None;
+    }
+}
+
+/// Baut aus den Eingaben im Dialog die neue Quelle (fragt bei Bedarf nach Dateien).
+fn make_kind(d: &AddDialog, s: &Arc<Shared>) -> Option<SourceKind> {
+    use crate::model::{BrowserCfg, ClockCfg, ClockMode, GameCfg, MediaCfg, SlideCfg};
+    let video: Vec<&str> = crate::sources::media::MEDIA_EXT.to_vec();
+    match d.kind {
+        AddKind::Monitor | AddKind::Window | AddKind::Webcam => d.choices.get(d.pick).map(|c| c.kind.clone()),
+        AddKind::AudioIn | AddKind::AudioOut => {
+            let dev = if d.pick == usize::MAX { None } else { d.choices.get(d.pick).and_then(|c| match &c.kind { SourceKind::AudioIn { device, .. } | SourceKind::AudioOut { device, .. } => device.clone(), _ => None }) };
+            Some(if d.kind == AddKind::AudioIn { SourceKind::AudioIn { uid: 0, device: dev } } else { SourceKind::AudioOut { uid: 0, device: dev } })
+        }
+        AddKind::Game => {
+            let window = if d.game_any {
+                None
+            } else {
+                d.choices.get(d.pick).and_then(|c| match &c.kind { SourceKind::Window { title, process, .. } => Some((title.clone(), process.clone())), _ => None })
+            };
+            Some(SourceKind::Game(GameCfg { window, ..Default::default() }))
+        }
+        AddKind::Text => Some(SourceKind::Text { text: d.text.clone(), size: 72.0, color: [255, 255, 255, 255], shadow: true, ext: Default::default() }),
+        AddKind::Color => Some(SourceKind::Color { color: d.color }),
+        AddKind::Test => Some(SourceKind::TestPattern),
+        AddKind::Image => rfd::FileDialog::new()
+            .add_filter("Bilder", crate::sources::slideshow::IMAGE_EXT)
+            .pick_file()
+            .map(|f| SourceKind::Image { path: f.to_string_lossy().to_string() }),
+        AddKind::Slideshow => rfd::FileDialog::new()
+            .add_filter("Bilder", crate::sources::slideshow::IMAGE_EXT)
+            .pick_files()
+            .map(|f| SourceKind::Slideshow(SlideCfg { files: f.into_iter().map(|p| p.to_string_lossy().to_string()).collect(), ..Default::default() })),
+        AddKind::Media => {
+            if crate::sources::media::is_url(d.url.trim()) {
+                Some(SourceKind::Media(MediaCfg { files: vec![d.url.trim().to_string()], restart_on_active: false, hide_at_end: false, ..Default::default() }))
+            } else {
+                rfd::FileDialog::new()
+                    .add_filter("Video und Audio", &video)
+                    .pick_file()
+                    .map(|f| SourceKind::Media(MediaCfg { files: vec![f.to_string_lossy().to_string()], ..Default::default() }))
+            }
+        }
+        AddKind::Playlist => rfd::FileDialog::new()
+            .add_filter("Video und Audio", &video)
+            .pick_files()
+            .map(|f| SourceKind::Media(MediaCfg { files: f.into_iter().map(|p| p.to_string_lossy().to_string()).collect(), looping: true, restart_on_active: false, ..Default::default() })),
+        AddKind::Browser => {
+            let url = if d.url.trim().is_empty() { BrowserCfg::default().url } else { d.url.trim().to_string() };
+            let (w, h) = { let p = s.project.read(); (p.settings.width.min(1920), p.settings.height.min(1080)) };
+            Some(SourceKind::Browser(BrowserCfg { url, width: w / 2, height: h / 2, ..Default::default() }))
+        }
+        AddKind::Scene => (d.scene_pick != 0).then_some(SourceKind::SceneRef { scene: d.scene_pick }),
+        AddKind::Clock => Some(SourceKind::Clock(ClockCfg { mode: ClockMode::CountdownFor, ..Default::default() })),
+        AddKind::Network => Some(SourceKind::Network { host: String::new(), feed: String::new(), code: String::new() }),
     }
 }
 

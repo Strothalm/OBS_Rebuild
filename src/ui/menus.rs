@@ -2,7 +2,6 @@
 //! Dazu Umbenennen, Gruppen und Bildschirmfotos einzelner Quellen.
 
 use super::actions;
-use super::dialogs::{AddDialog, ADD_KINDS};
 use super::{Projector, Tab, UiState};
 use crate::model::{BlendMode, Group, Item, ScaleFilter, SourceKind};
 use crate::shared::Shared;
@@ -80,12 +79,7 @@ fn fade_menu(ui: &mut egui::Ui, current: u32) -> Option<u32> {
 
 fn add_source_menu(ui: &mut egui::Ui, st: &mut UiState) {
     ui.menu_button("Quelle hinzufügen", |ui| {
-        for (label, kind) in ADD_KINDS {
-            if ui.button(*label).clicked() {
-                st.add_dialog = Some(AddDialog::new(*kind));
-                ui.close();
-            }
-        }
+        super::dialogs::add_menu(ui, st);
     });
 }
 

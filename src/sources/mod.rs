@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 mod win;
 
+pub mod clock;
+pub mod media;
+pub mod slideshow;
 pub mod text;
 
 pub struct Runtime {
@@ -39,7 +42,7 @@ const GRACE: Duration = Duration::from_secs(3);
 impl SourceManager {
     /// Liefert die Ablage einer Quelle und startet sie bei Bedarf.
     pub fn need(&mut self, kind: &SourceKind) -> Option<Arc<SourceSlot>> {
-        if matches!(kind, SourceKind::Color { .. }) {
+        if matches!(kind, SourceKind::Color { .. } | SourceKind::SceneRef { .. }) || kind.audio_only() {
             return None;
         }
         let key = kind.key();
@@ -83,31 +86,48 @@ fn start(kind: &SourceKind, slot: Arc<SourceSlot>) -> Option<Box<dyn FnOnce() + 
             });
             None
         }
-        SourceKind::Text { text, size, color, shadow } => {
-            match text::render(&text, size, color, shadow) {
+        SourceKind::Text { text, size, color, shadow, ext } => {
+            if !ext.from_file.trim().is_empty() {
+                let e2 = ext.clone();
+                return Some(text::start_file_watch(
+                    ext.from_file.clone(),
+                    ext.chatlog,
+                    ext.chatlog_lines,
+                    move |t| text::render_ext(t, size, color, shadow, &e2),
+                    slot,
+                ));
+            }
+            match text::render_ext(&text, size, color, shadow, &ext) {
                 Some((w, h, data)) => slot.put(w, h, data, true),
                 None => slot.set_status("Keine Schriftart gefunden"),
             }
             None
         }
+        SourceKind::Media(cfg) => Some(media::start(cfg, slot)),
+        SourceKind::Slideshow(cfg) => Some(slideshow::start(cfg, slot)),
+        SourceKind::Clock(cfg) => Some(clock::start(cfg, slot)),
         SourceKind::TestPattern => {
             let (flag, stop) = stop_flag();
             std::thread::spawn(move || test_pattern(slot, flag));
             Some(stop)
         }
         #[cfg(windows)]
-        SourceKind::Monitor { index } => win::start_monitor(index, slot),
+        SourceKind::Monitor { index, cursor } => win::start_monitor(index, cursor, slot),
         #[cfg(windows)]
-        SourceKind::Window { title, process } => win::start_window(title, process, slot),
+        SourceKind::Window { title, process, cursor, client_area } => win::start_window(title, process, cursor, client_area, slot),
         #[cfg(windows)]
-        SourceKind::Webcam { index, .. } => win::start_webcam(index, slot),
+        SourceKind::Webcam { index, res, fps, .. } => win::start_webcam(index, res, fps, slot),
+        #[cfg(windows)]
+        SourceKind::Game(cfg) => win::start_game(cfg, slot),
+        #[cfg(windows)]
+        SourceKind::Browser(cfg) => win::start_browser(cfg, slot),
         #[cfg(not(windows))]
-        SourceKind::Monitor { .. } | SourceKind::Window { .. } | SourceKind::Webcam { .. } => {
+        SourceKind::Monitor { .. } | SourceKind::Window { .. } | SourceKind::Webcam { .. } | SourceKind::Game(_) | SourceKind::Browser(_) => {
             slot.set_status("Nur unter Windows verfügbar");
             None
         }
         SourceKind::Network { host, feed, code } => Some(crate::feeds::start_video(host, feed, code, slot)),
-        SourceKind::Color { .. } => None,
+        SourceKind::Color { .. } | SourceKind::SceneRef { .. } | SourceKind::AudioIn { .. } | SourceKind::AudioOut { .. } => None,
     }
 }
 
@@ -178,6 +198,19 @@ pub fn list_webcams() -> Vec<Choice> {
     }
     #[cfg(not(windows))]
     {
+        vec![]
+    }
+}
+
+/// Auflösungen, die eine Kamera bzw. ein Capture-Stick anbietet (Breite, Höhe, fps).
+pub fn webcam_formats(index: u32) -> Vec<(u32, u32, u32)> {
+    #[cfg(windows)]
+    {
+        win::webcam_formats(index)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = index;
         vec![]
     }
 }

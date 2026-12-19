@@ -11,6 +11,7 @@ mod help;
 pub mod icons;
 mod on_air;
 mod settings;
+mod source_props;
 pub mod splash;
 mod panels;
 
@@ -89,6 +90,8 @@ pub enum Projector {
     Program,
     Preview,
     Source(u64),
+    /// Alle Szenen auf einen Blick mit Vorschau und Programm (wie Multiview in OBS).
+    Multiview,
 }
 
 pub enum DragMode {
@@ -140,6 +143,12 @@ pub struct UiState {
     pub projectors: Vec<Projector>,
     pub rename: Option<menus::Rename>,
     pub filters_for: Option<u64>,
+    /// Dialog „Transformieren bearbeiten“ für diese Quelle.
+    pub transform_for: Option<u64>,
+    /// Eingabefeld für Stream-Adressen in der Medienquelle.
+    pub media_url_buf: String,
+    /// Kamera-Formate, die gerade abgefragt wurden (Index → Liste).
+    pub cam_formats: std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<u32, Vec<(u32, u32, u32)>>>>,
     pub filter_sel: Option<u64>,
     pub filter_clipboard: Vec<crate::model::VideoFilter>,
     pub selected_group: Option<u64>,
@@ -292,6 +301,9 @@ impl App {
                 projectors: vec![],
                 rename: None,
                 filters_for: None,
+                transform_for: None,
+                media_url_buf: String::new(),
+                cam_formats: Default::default(),
                 filter_sel: None,
                 filter_clipboard: vec![],
                 selected_group: None,
@@ -550,6 +562,13 @@ impl App {
         }
         let typing = ctx.egui_wants_keyboard_input();
         let bindings = self.st.hotkeys.clone();
+        // Push-to-talk/-mute: solange gehalten.
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let held = |a: A| ctx.input(|i| crate::hotkeys::combo_for(&bindings, a).held(i));
+            self.shared.ptt_down.store(!typing && held(A::PushToTalk), Relaxed);
+            self.shared.ptm_down.store(!typing && held(A::PushToMute), Relaxed);
+        }
         let fired: Vec<A> = ctx.input(|i| bindings.iter().filter(|b| b.combo.pressed(i)).map(|b| b.action).collect());
         for a in fired {
             if typing && !a.global() {
@@ -700,6 +719,29 @@ impl App {
             }
             A::Help => self.st.show_keys = !self.st.show_keys,
             A::Settings => self.st.settings = Some(s.project.read().settings.clone()),
+            // Werden gehalten statt gedrückt (siehe handle_keys).
+            A::PushToTalk | A::PushToMute => {}
+            A::MediaPlayPause => media_cmd(&s, sel, crate::sources::media::Cmd::Toggle),
+            A::MediaRestart => media_cmd(&s, sel, crate::sources::media::Cmd::Restart),
+            A::MediaStop => media_cmd(&s, sel, crate::sources::media::Cmd::Stop),
+            A::MediaNext => media_cmd(&s, sel, crate::sources::media::Cmd::Next),
+            A::MediaPrev => media_cmd(&s, sel, crate::sources::media::Cmd::Prev),
+            A::ReplaySave => actions::save_replay(&s, &mut self.st),
+            A::PauseRecord => actions::toggle_pause(&s, &mut self.st),
+            A::EditTransform => self.st.transform_for = sel,
+            A::Multiview => self.st.projectors.push(Projector::Multiview),
+            A::CenterScreen => {
+                if let Some(id) = sel {
+                    let mut p = s.project.write();
+                    let (cw, ch) = (p.settings.width as f32, p.settings.height as f32);
+                    if let Some(it) = p.find_item_mut(id) {
+                        it.x = ((cw - it.w) / 2.0).round();
+                        it.y = ((ch - it.h) / 2.0).round();
+                    }
+                    drop(p);
+                    s.touch();
+                }
+            }
         }
     }
 
@@ -1010,5 +1052,26 @@ impl eframe::App for App {
         self.layout_dirty_at = Some(Instant::now());
         self.save(true);
         std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// Medien-/Diashow-Befehl: an die ausgewählte Quelle, sonst an alle in der Live-Szene.
+pub(crate) fn media_cmd(s: &Arc<Shared>, sel: Option<u64>, cmd: crate::sources::media::Cmd) {
+    let p = s.project.read();
+    let Some(sc) = p.active_scene() else { return };
+    let controllable = |k: &crate::model::SourceKind| matches!(k, crate::model::SourceKind::Media(_) | crate::model::SourceKind::Slideshow(_) | crate::model::SourceKind::Clock(_));
+    let selected: Vec<u64> = sel
+        .and_then(|id| p.scenes.iter().flat_map(|s| s.items.iter()).find(|i| i.id == id))
+        .filter(|i| controllable(&i.kind))
+        .and_then(|i| i.kind.uid())
+        .into_iter()
+        .collect();
+    let targets: Vec<u64> = if selected.is_empty() {
+        sc.items.iter().filter(|i| sc.item_visible(i) && controllable(&i.kind)).filter_map(|i| i.kind.uid()).collect()
+    } else {
+        selected
+    };
+    for u in targets {
+        crate::sources::media::send(u, cmd.clone());
     }
 }

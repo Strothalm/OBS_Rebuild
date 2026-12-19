@@ -39,6 +39,13 @@ pub fn opaque(data: &mut [u8]) {
     }
 }
 
+impl Preview {
+    /// Kopie für die Anzeige (ohne den Mutex lange zu halten).
+    pub fn clone_view(&self) -> Preview {
+        Preview { w: self.w, h: self.h, data: self.data.clone(), seq: self.seq }
+    }
+}
+
 impl SourceSlot {
     pub fn put(&self, w: u32, h: u32, mut data: Vec<u8>, has_alpha: bool) {
         if !has_alpha {
@@ -115,6 +122,11 @@ pub struct AudioView {
 }
 
 pub struct Shared {
+    /// Push-to-talk- bzw. Push-to-mute-Taste ist gerade gedrückt.
+    pub ptt_down: std::sync::atomic::AtomicBool,
+    pub ptm_down: std::sync::atomic::AtomicBool,
+    /// Ein Multiview-Fenster ist offen: alle Szenen als Miniatur zeichnen.
+    pub multiview: std::sync::atomic::AtomicBool,
     pub project: RwLock<Project>,
     /// Wird bei jeder Änderung am Projekt erhöht.
     pub rev: AtomicU64,
@@ -186,6 +198,9 @@ impl Shared {
             rec_wanted: std::sync::atomic::AtomicBool::new(false),
             preview_target: std::sync::atomic::AtomicU32::new(1280),
             studio_target: std::sync::atomic::AtomicU32::new(960),
+            ptt_down: Default::default(),
+            ptm_down: Default::default(),
+            multiview: Default::default(),
         })
     }
 

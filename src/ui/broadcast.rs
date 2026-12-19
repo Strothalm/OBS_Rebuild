@@ -108,7 +108,7 @@ pub fn saved_profiles() -> Vec<(std::path::PathBuf, Profile)> {
 }
 
 fn text_item(p: &mut crate::model::Project, text: &str, size: f32) -> Item {
-    p.new_item(text.into(), SourceKind::Text { text: text.into(), size, color: [255, 255, 255, 255], shadow: true })
+    p.new_item(text.into(), SourceKind::Text { text: text.into(), size, color: [255, 255, 255, 255], shadow: true, ext: Default::default() })
 }
 
 fn error_scene(p: &mut crate::model::Project, w: u32) -> Scene {
@@ -170,6 +170,7 @@ pub fn builtin(name: &str, base: &Settings) -> Profile {
             muted: false,
             monitor: false,
             fx: Default::default(),
+            ..Track::blank()
         });
     }
     Profile {
@@ -813,6 +814,7 @@ fn receiver(ui: &mut egui::Ui, s: &Arc<Shared>, st: &mut UiState) {
                                 muted: false,
                                 monitor: false,
                                 fx: Default::default(),
+                                ..Track::blank()
                             });
                             drop(p);
                             s.touch();

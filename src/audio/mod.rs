@@ -136,6 +136,7 @@ fn build_input(host: &cpal::Host, kind: &TrackKind, ring: Arc<Mutex<Ring>>) -> R
             (d, c)
         }
         TrackKind::Network { .. } => return Err("Netzwerk-Ton wird gesondert gestartet".into()),
+        TrackKind::Media { .. } => return Err("Medien-Ton kommt von der Medienquelle".into()),
     };
     let channels = cfg.channels() as usize;
     let rate = cfg.sample_rate() as f64;
@@ -263,6 +264,10 @@ fn run(shared: Arc<Shared>) {
     let host = cpal::default_host();
     let mut inputs: HashMap<u64, Input> = HashMap::new();
     let mut dsps: HashMap<u64, dsp::TrackDsp> = HashMap::new();
+    let mut extras: HashMap<u64, dsp::TrackExtra> = HashMap::new();
+    // Push-to-talk/-mute: wann die Taste zuletzt gedrückt war.
+    let mut ptt_last: Option<Instant> = None;
+    let mut ptm_last: Option<Instant> = None;
     let mut limiter = dsp::Limiter::new();
     let monitor_ring = Arc::new(Mutex::new(Ring::new(OUT_RATE, OUT_RATE, 150.0)));
     let mut monitor_stream: Option<cpal::Stream> = None;
@@ -282,6 +287,7 @@ fn run(shared: Arc<Shared>) {
         // Eingänge an die Spurliste anpassen.
         inputs.retain(|id, inp| tracks.iter().any(|t| t.id == *id && t.kind == inp.kind));
         dsps.retain(|id, _| tracks.iter().any(|t| t.id == *id));
+        extras.retain(|id, _| tracks.iter().any(|t| t.id == *id));
         for t in &tracks {
             let entry = inputs.entry(t.id).or_insert_with(|| Input {
                 kind: t.kind.clone(),
@@ -290,6 +296,9 @@ fn run(shared: Arc<Shared>) {
                 retry_at: Some(Instant::now()),
                 net: None,
             });
+            if matches!(t.kind, TrackKind::Media { .. }) {
+                continue;
+            }
             if let TrackKind::Network { host, feed, code } = &t.kind {
                 if entry.net.is_none() {
                     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -326,7 +335,7 @@ fn run(shared: Arc<Shared>) {
                 }
             }
         }
-        let want_monitor = tracks.iter().any(|t| t.monitor);
+        let want_monitor = tracks.iter().any(|t| t.monitor || t.monitor_only);
         if want_monitor && monitor_stream.is_none() && tick % 100 == 0 {
             match build_monitor(&host, monitor_ring.clone()) {
                 Ok(s) => monitor_stream = Some(s),
@@ -342,12 +351,30 @@ fn run(shared: Arc<Shared>) {
         master.fill(0.0);
         mon.fill(0.0);
         let mut meters: HashMap<u64, Meter> = HashMap::new();
+        let now = Instant::now();
+        if shared.ptt_down.load(std::sync::atomic::Ordering::Relaxed) {
+            ptt_last = Some(now);
+        }
+        if shared.ptm_down.load(std::sync::atomic::Ordering::Relaxed) {
+            ptm_last = Some(now);
+        }
         for t in &tracks {
             let Some(inp) = inputs.get(&t.id) else { continue };
-            inp.ring.lock().pull(&mut buf);
+            match &t.kind {
+                TrackKind::Media { uid } => crate::sources::media::pull_audio(*uid, &mut buf),
+                _ => inp.ring.lock().pull(&mut buf),
+            }
+            let ex = extras.entry(t.id).or_insert_with(dsp::TrackExtra::new);
+            ex.pre(&t.fx, &mut buf);
             let dsp = dsps.entry(t.id).or_insert_with(dsp::TrackDsp::new);
             dsp.process(&t.fx, &mut buf);
-            let gain = if t.muted { 0.0 } else { 10f32.powf(t.volume_db / 20.0) };
+            ex.dynamics(&t.fx, &mut buf);
+            // Audioquelle einer Szene: nur hörbar, wenn die Szene live ist.
+            let scene_live = t.source_uid.is_none_or(crate::sources::media::is_active);
+            let hold = Duration::from_millis(t.ptt_delay_ms as u64);
+            let ptt_ok = !t.push_to_talk || ptt_last.is_some_and(|l| now.duration_since(l) <= hold);
+            let ptm_ok = !t.push_to_mute || !ptm_last.is_some_and(|l| now.duration_since(l) <= hold);
+            let gain = if t.muted || !scene_live || !ptt_ok || !ptm_ok { 0.0 } else { 10f32.powf(t.volume_db / 20.0) };
             let mut m = Meter { gain_reduction_db: dsp.gain_reduction_db, ..Default::default() };
             for fr in buf.chunks_exact_mut(2) {
                 fr[0] *= gain;
@@ -360,10 +387,13 @@ fn run(shared: Arc<Shared>) {
             m.rms[0] = (m.rms[0] / BLOCK as f32).sqrt();
             m.rms[1] = (m.rms[1] / BLOCK as f32).sqrt();
             meters.insert(t.id, m);
-            for (o, s) in master.iter_mut().zip(buf.iter()) {
-                *o += *s;
+            ex.place(t.mono, t.balance, t.sync_ms, &mut buf);
+            if !t.monitor_only {
+                for (o, s) in master.iter_mut().zip(buf.iter()) {
+                    *o += *s;
+                }
             }
-            if t.monitor {
+            if t.monitor || t.monitor_only {
                 for (o, s) in mon.iter_mut().zip(buf.iter()) {
                     *o += *s;
                 }

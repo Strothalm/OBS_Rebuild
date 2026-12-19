@@ -47,6 +47,17 @@ pub enum Icon {
     Filter,
     Transition,
     Check,
+    Film,
+    Slides,
+    Clock,
+    Gamepad,
+    Globe,
+    Layers,
+    Pause,
+    Stop,
+    SkipNext,
+    SkipPrev,
+    Restart,
 }
 
 fn arc(c: Pos2, r: f32, a0: f32, a1: f32) -> Vec<Pos2> {
@@ -250,6 +261,62 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             p.line_segment([pt(0.0, -2.0), pt(0.0, 1.8)], st);
             p.circle_filled(pt(0.0, 3.6), 0.8 * u, color);
         }
+        Icon::Film => {
+            p.rect_stroke(r(-6.5, -5.0, 6.5, 5.0), CornerRadius::same((1.5 * u) as u8), st, egui::StrokeKind::Middle);
+            for x in [-4.5f32, -1.5, 1.5, 4.5] {
+                p.rect_filled(Rect::from_center_size(pt(x, -3.5), egui::vec2(1.2 * u, 1.0 * u)), CornerRadius::ZERO, color);
+                p.rect_filled(Rect::from_center_size(pt(x, 3.5), egui::vec2(1.2 * u, 1.0 * u)), CornerRadius::ZERO, color);
+            }
+            p.add(Shape::convex_polygon(vec![pt(-1.5, -2.0), pt(2.5, 0.0), pt(-1.5, 2.0)], color, Stroke::NONE));
+        }
+        Icon::Slides => {
+            p.rect_stroke(r(-4.0, -6.0, 6.5, 2.5), CornerRadius::same((1.0 * u) as u8), st, egui::StrokeKind::Middle);
+            p.rect_stroke(r(-6.5, -3.5, 4.0, 5.5), CornerRadius::same((1.0 * u) as u8), st, egui::StrokeKind::Middle);
+            p.add(Shape::line(vec![pt(-5.0, 4.0), pt(-2.0, 0.5), pt(0.0, 2.5), pt(1.5, 1.0), pt(3.0, 4.0)], st));
+        }
+        Icon::Clock => {
+            p.circle_stroke(c, 6.0 * u, st);
+            p.line_segment([pt(0.0, 0.0), pt(0.0, -3.8)], st);
+            p.line_segment([pt(0.0, 0.0), pt(2.8, 1.6)], st);
+        }
+        Icon::Gamepad => {
+            p.rect_stroke(r(-7.0, -3.5, 7.0, 4.0), CornerRadius::same((3.5 * u) as u8), st, egui::StrokeKind::Middle);
+            p.line_segment([pt(-4.5, 0.2), pt(-1.5, 0.2)], st);
+            p.line_segment([pt(-3.0, -1.3), pt(-3.0, 1.7)], st);
+            p.circle_filled(pt(2.5, -0.6), 0.9 * u, color);
+            p.circle_filled(pt(4.5, 1.0), 0.9 * u, color);
+        }
+        Icon::Globe => {
+            p.circle_stroke(c, 6.0 * u, st);
+            p.line_segment([pt(-6.0, 0.0), pt(6.0, 0.0)], st);
+            p.add(Shape::line(arc(c, 6.0 * u, -1.5708, 1.5708).iter().map(|q| Pos2::new(c.x + (q.x - c.x) * 0.45, q.y)).collect(), st));
+            p.add(Shape::line(arc(c, 6.0 * u, 1.5708, 4.7124).iter().map(|q| Pos2::new(c.x + (q.x - c.x) * 0.45, q.y)).collect(), st));
+        }
+        Icon::Layers => {
+            p.add(Shape::closed_line(vec![pt(0.0, -6.0), pt(6.5, -2.5), pt(0.0, 1.0), pt(-6.5, -2.5)], st));
+            p.add(Shape::line(vec![pt(-6.5, 1.0), pt(0.0, 4.5), pt(6.5, 1.0)], st));
+        }
+        Icon::Pause => {
+            p.rect_filled(r(-4.0, -5.0, -1.2, 5.0), CornerRadius::same(1), color);
+            p.rect_filled(r(1.2, -5.0, 4.0, 5.0), CornerRadius::same(1), color);
+        }
+        Icon::Stop => {
+            p.rect_filled(r(-4.5, -4.5, 4.5, 4.5), CornerRadius::same((1.0 * u) as u8), color);
+        }
+        Icon::SkipNext | Icon::SkipPrev => {
+            let k = if icon == Icon::SkipNext { 1.0 } else { -1.0 };
+            p.add(Shape::convex_polygon(
+                if k > 0.0 { vec![pt(-5.0, -5.0), pt(2.5, 0.0), pt(-5.0, 5.0)] } else { vec![pt(5.0, -5.0), pt(5.0, 5.0), pt(-2.5, 0.0)] },
+                color,
+                Stroke::NONE,
+            ));
+            p.rect_filled(if k > 0.0 { r(3.0, -5.0, 5.0, 5.0) } else { r(-5.0, -5.0, -3.0, 5.0) }, CornerRadius::ZERO, color);
+        }
+        Icon::Restart => {
+            p.add(Shape::line(arc(c, 5.5 * u, -2.6, 2.2), st));
+            let tip = pt(5.5 * (-2.6f32).cos(), 5.5 * (-2.6f32).sin());
+            p.add(Shape::convex_polygon(vec![tip + egui::vec2(-2.8 * u, -0.6 * u), tip + egui::vec2(1.6 * u, -2.2 * u), tip + egui::vec2(0.6 * u, 2.4 * u)], color, Stroke::NONE));
+        }
     }
 }
 
@@ -264,6 +331,14 @@ pub fn for_kind(kind: &crate::model::SourceKind) -> Icon {
         K::Color { .. } => Icon::Color,
         K::TestPattern => Icon::Pattern,
         K::Network { .. } => Icon::Link,
+        K::Media(_) => Icon::Film,
+        K::Slideshow(_) => Icon::Slides,
+        K::SceneRef { .. } => Icon::Layers,
+        K::Clock(_) => Icon::Clock,
+        K::Game(_) => Icon::Gamepad,
+        K::Browser(_) => Icon::Globe,
+        K::AudioIn { .. } => Icon::Mic,
+        K::AudioOut { .. } => Icon::Speaker,
     }
 }
 

@@ -1997,6 +1997,7 @@ dependencies = [
  "rustfft",
  "serde",
  "serde_json",
+ "ttf-parser",
  "window-vibrancy",
  "windows-capture",
  "windows-sys 0.59.0",

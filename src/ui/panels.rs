@@ -710,13 +710,7 @@ fn sources(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
     ui.horizontal(|ui| {
         let add = glass::icon_button(ui, Icon::Plus, false, glass::accent(), "Quelle hinzufügen");
         egui::Popup::menu(&add).show(|ui| {
-            ui.set_min_width(180.0);
-            for (label, kind) in super::dialogs::ADD_KINDS {
-                if ui.button(*label).clicked() {
-                    st.add_dialog = Some(super::dialogs::AddDialog::new(*kind));
-                    ui.close();
-                }
-            }
+            super::dialogs::add_menu(ui, st);
             ui.separator();
             if ui.button("Neue Gruppe").clicked() {
                 super::menus::new_group(s, st, st.selected_item);
@@ -771,64 +765,15 @@ fn properties(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
         });
         ui.add_space(6.0);
         glass::section_label(ui, it.kind.type_name());
-        match &mut it.kind {
-            SourceKind::Text { text, size, color, shadow } => {
-                ui.add(egui::TextEdit::multiline(text).desired_rows(2).desired_width(f32::INFINITY));
-                ui.horizontal(|ui| {
-                    ui.label("Größe");
-                    ui.add(egui::DragValue::new(size).range(8.0..=400.0).suffix(" px"));
-                    ui.label("Farbe");
-                    ui.color_edit_button_srgba_unmultiplied(color);
-                });
-                ui.horizontal(|ui| {
-                    glass::toggle(ui, shadow);
-                    ui.label("Schatten");
-                });
-            }
-            SourceKind::Color { color } => {
-                ui.horizontal(|ui| {
-                    ui.label("Farbe");
-                    ui.color_edit_button_srgba_unmultiplied(color);
-                });
-            }
-            SourceKind::Image { path } => {
-                ui.label(RichText::new(path.as_str()).size(11.0).color(glass::dim()));
-                if ui.button("Anderes Bild …").clicked() {
-                    if let Some(f) = rfd::FileDialog::new().add_filter("Bilder", &["png", "jpg", "jpeg"]).pick_file() {
-                        *path = f.to_string_lossy().to_string();
-                        it.fit_pending = true;
-                    }
-                }
-            }
-            SourceKind::Monitor { index } => {
-                ui.label(format!("Bildschirm {index}"));
-            }
-            SourceKind::Window { title, process } => {
-                ui.label(format!("{title}\n{process}"));
-            }
-            SourceKind::Webcam { name, .. } => {
-                ui.label(name.as_str());
-            }
-            SourceKind::TestPattern => {
-                ui.label("Bewegtes Testbild");
-            }
-            SourceKind::Network { host, feed, code } => {
-                egui::Grid::new("netsrc").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                    ui.label("Superquelle");
-                    ui.add(egui::TextEdit::singleline(host).desired_width(200.0));
-                    ui.end_row();
-                    ui.label("Signal");
-                    ui.add(egui::TextEdit::singleline(feed).desired_width(200.0));
-                    ui.end_row();
-                    ui.label("Code");
-                    ui.add(egui::TextEdit::singleline(code).password(true).desired_width(200.0));
-                    ui.end_row();
-                });
-            }
+        if super::source_props::kind_properties(ui, s, st, &mut it.kind) {
+            it.fit_pending = true;
         }
         let status = s.slot_status(it.id);
         if !status.is_empty() {
             ui.label(RichText::new(status).color(glass::WARN).size(11.5));
+        }
+        if it.kind.audio_only() {
+            return;
         }
         ui.add_space(8.0);
         glass::section_label(ui, "Position und Größe");
@@ -870,7 +815,7 @@ fn properties(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                 it.y = ((ch - it.h) / 2.0).round();
             }
         });
-        if !matches!(it.kind, SourceKind::Color { .. } | SourceKind::Text { .. }) {
+        if !matches!(it.kind, SourceKind::Color { .. } | SourceKind::Text { .. } | SourceKind::Clock(_)) {
             ui.add_space(8.0);
             glass::section_label(ui, "Zuschneiden (Pixel der Quelle)");
             egui::Grid::new("crop").num_columns(4).spacing([8.0, 6.0]).show(ui, |ui| {
@@ -898,6 +843,82 @@ fn properties(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
 
 // ---------------------------------------------------------------- Audio-Mixer
 
+#[derive(Clone, Copy, PartialEq)]
+enum Monitoring {
+    Off,
+    Only,
+    Both,
+}
+
+/// Erweiterte Audioeigenschaften einer Spur wie in OBS (Balance, Versatz, Mithören, Spuren, Push-to-talk).
+pub(crate) fn advanced_audio(ui: &mut Ui, t: &mut Track) {
+    ui.set_min_width(300.0);
+    egui::Grid::new(("adv-audio", t.id)).num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+        ui.label("Lautstärke");
+        ui.add(egui::DragValue::new(&mut t.volume_db).range(-60.0..=26.0).speed(0.2).suffix(" dB"));
+        ui.end_row();
+        ui.label("Mono");
+        glass::toggle(ui, &mut t.mono);
+        ui.end_row();
+        ui.label("Balance");
+        ui.horizontal(|ui| {
+            let label = if t.balance.abs() < 0.01 { "Mitte".to_string() } else if t.balance < 0.0 { format!("L {:.0} %", -t.balance * 100.0) } else { format!("R {:.0} %", t.balance * 100.0) };
+            ui.add(egui::Slider::new(&mut t.balance, -1.0..=1.0).show_value(false).text(label));
+            if ui.small_button("Mitte").clicked() {
+                t.balance = 0.0;
+            }
+        });
+        ui.end_row();
+        ui.label("Sync-Versatz");
+        ui.add(egui::DragValue::new(&mut t.sync_ms).range(0..=20_000).speed(5.0).suffix(" ms")).on_hover_text("Ton später abspielen, damit er zum Bild passt (z. B. Kamera mit Verzögerung).");
+        ui.end_row();
+        ui.label("Mithören");
+        let mut m = if t.monitor_only { Monitoring::Only } else if t.monitor { Monitoring::Both } else { Monitoring::Off };
+        egui::ComboBox::from_id_salt(("mon", t.id))
+            .selected_text(match m {
+                Monitoring::Off => "Aus",
+                Monitoring::Only => "Nur mithören (Ausgabe stumm)",
+                Monitoring::Both => "Mithören und ausgeben",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut m, Monitoring::Off, "Aus");
+                ui.selectable_value(&mut m, Monitoring::Only, "Nur mithören (Ausgabe stumm)");
+                ui.selectable_value(&mut m, Monitoring::Both, "Mithören und ausgeben");
+            });
+        t.monitor = m == Monitoring::Both;
+        t.monitor_only = m == Monitoring::Only;
+        ui.end_row();
+        ui.label("Aufnahmespuren");
+        ui.horizontal(|ui| {
+            for i in 0..6u8 {
+                let mut on = t.rec_tracks & (1 << i) != 0;
+                if ui.checkbox(&mut on, format!("{}", i + 1)).changed() {
+                    if on {
+                        t.rec_tracks |= 1 << i;
+                    } else {
+                        t.rec_tracks &= !(1 << i);
+                    }
+                }
+            }
+        });
+        ui.end_row();
+        ui.label("Push-to-talk");
+        glass::toggle(ui, &mut t.push_to_talk);
+        ui.end_row();
+        ui.label("Push-to-mute");
+        glass::toggle(ui, &mut t.push_to_mute);
+        ui.end_row();
+        if t.push_to_talk || t.push_to_mute {
+            ui.label("Verzögerung");
+            ui.add(egui::DragValue::new(&mut t.ptt_delay_ms).range(0..=5000).speed(10.0).suffix(" ms"));
+            ui.end_row();
+        }
+    });
+    if t.push_to_talk || t.push_to_mute {
+        ui.label(RichText::new("Tasten unter Einstellungen → Hotkeys („Push-to-talk“, „Push-to-mute“).").size(10.5).color(glass::dim()));
+    }
+}
+
 fn mixer(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
     let tracks: Vec<Track> = s.project.read().tracks.clone();
     let (meters, master, errors) = {
@@ -911,18 +932,24 @@ fn mixer(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
     let track_menu = |ui: &mut Ui, t: &Track, t2: &mut Track, remove: &mut Option<u64>| {
         ui.set_min_width(220.0);
         ui.label(RichText::new("Gerät").color(glass::dim()).size(11.0));
+        let bound = t2.source_uid.is_some();
         let (devices, current) = match &t2.kind {
+            _ if bound => {
+                ui.label(RichText::new("Gehört zu einer Quelle in einer Szene: nur hörbar, wenn die Szene live ist. Gerät und Datei in den Eigenschaften der Quelle.").size(11.0).color(glass::dim()));
+                (vec![], Some(String::new()))
+            }
             crate::model::TrackKind::Input { device } => (crate::audio::list_input_devices(), device.clone()),
             crate::model::TrackKind::Desktop { device } => (crate::audio::list_output_devices(), device.clone()),
             crate::model::TrackKind::Network { host, feed, .. } => {
                 ui.label(RichText::new(format!("{feed} von {host}")).size(12.0));
                 (vec![], Some(String::new()))
             }
+            crate::model::TrackKind::Media { .. } => (vec![], Some(String::new())),
         };
-        let is_net = matches!(t2.kind, crate::model::TrackKind::Network { .. });
+        let is_net = bound || matches!(t2.kind, crate::model::TrackKind::Network { .. } | crate::model::TrackKind::Media { .. });
         let mut pick = |d: Option<String>| match &mut t2.kind {
             crate::model::TrackKind::Input { device } | crate::model::TrackKind::Desktop { device } => *device = d,
-            crate::model::TrackKind::Network { .. } => {}
+            crate::model::TrackKind::Network { .. } | crate::model::TrackKind::Media { .. } => {}
         };
         if !is_net && ui.radio(current.is_none(), "Standardgerät").clicked() {
             pick(None);
@@ -942,6 +969,7 @@ fn mixer(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
             t2.volume_db = 0.0;
             ui.close();
         }
+        ui.menu_button("Erweiterte Audioeigenschaften", |ui| advanced_audio(ui, t2));
         if ui.button("Spur entfernen").clicked() {
             *remove = Some(t.id);
             ui.close();
@@ -972,6 +1000,7 @@ fn mixer(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                             crate::model::TrackKind::Input { .. } => Icon::Mic,
                             crate::model::TrackKind::Desktop { .. } => Icon::Speaker,
                             crate::model::TrackKind::Network { .. } => Icon::Link,
+                            crate::model::TrackKind::Media { .. } => Icon::Film,
                         };
                         ui.horizontal(|ui| {
                             icons::show(ui, icon, 14.0, glass::accent());
@@ -1038,6 +1067,7 @@ fn mixer(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                             crate::model::TrackKind::Input { .. } => Icon::Mic,
                             crate::model::TrackKind::Desktop { .. } => Icon::Speaker,
                             crate::model::TrackKind::Network { .. } => Icon::Link,
+                            crate::model::TrackKind::Media { .. } => Icon::Film,
                         };
                         icons::show(ui, icon, 16.0, glass::accent());
                         ui.label(RichText::new(&t.name).strong());
@@ -1095,7 +1125,7 @@ fn add_track(s: &Arc<Shared>, kind: crate::model::TrackKind, name: &str) {
     let id = p.new_id();
     let n = p.tracks.iter().filter(|t| t.name.starts_with(name)).count();
     let name = if n == 0 { name.to_string() } else { format!("{name} {}", n + 1) };
-    p.tracks.push(Track { id, name, kind, volume_db: 0.0, muted: false, monitor: false, fx: Fx::default() });
+    p.tracks.push(Track { id, name, kind, volume_db: 0.0, muted: false, monitor: false, fx: Fx::default(), ..Track::blank() });
     drop(p);
     s.touch();
 }

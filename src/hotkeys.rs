@@ -29,6 +29,18 @@ pub enum Action {
     ZoomReset,
     Help,
     Settings,
+    PushToTalk,
+    PushToMute,
+    MediaPlayPause,
+    MediaRestart,
+    MediaStop,
+    MediaNext,
+    MediaPrev,
+    ReplaySave,
+    PauseRecord,
+    EditTransform,
+    Multiview,
+    CenterScreen,
 }
 
 impl Action {
@@ -59,13 +71,28 @@ impl Action {
             Action::ZoomReset => "Zoom der Vorschau zurücksetzen".into(),
             Action::Help => "Tastenkürzel anzeigen".into(),
             Action::Settings => "Einstellungen".into(),
+            Action::PushToTalk => "Push-to-talk (gedrückt halten)".into(),
+            Action::PushToMute => "Push-to-mute (gedrückt halten)".into(),
+            Action::MediaPlayPause => "Medien: Abspielen / Pause".into(),
+            Action::MediaRestart => "Medien: Neu starten".into(),
+            Action::MediaStop => "Medien: Stopp".into(),
+            Action::MediaNext => "Medien / Diashow: Weiter".into(),
+            Action::MediaPrev => "Medien / Diashow: Zurück".into(),
+            Action::ReplaySave => "Wiederholungspuffer speichern".into(),
+            Action::PauseRecord => "Aufnahme pausieren / fortsetzen".into(),
+            Action::EditTransform => "Transformieren bearbeiten".into(),
+            Action::Multiview => "Multiview öffnen".into(),
+            Action::CenterScreen => "Auf Leinwand zentrieren".into(),
         }
     }
 
     pub fn group(&self) -> &'static str {
         match self {
             Action::ToggleRecord | Action::ToggleStream | Action::Transition | Action::LiveScene(_) | Action::PreviewScene(_) | Action::Screenshot => "Senden",
-            Action::MuteMic | Action::MuteDesktop => "Audio",
+            Action::ReplaySave | Action::PauseRecord => "Senden",
+            Action::MuteMic | Action::MuteDesktop | Action::PushToTalk | Action::PushToMute => "Audio",
+            Action::MediaPlayPause | Action::MediaRestart | Action::MediaStop | Action::MediaNext | Action::MediaPrev => "Medien",
+            Action::Multiview => "Ansicht",
             Action::OnAir | Action::Fullscreen | Action::ZoomReset | Action::Help | Action::Settings => "Ansicht",
             _ => "Quellen bearbeiten",
         }
@@ -73,7 +100,7 @@ impl Action {
 
     /// Funktioniert auch, während ein Textfeld aktiv ist.
     pub fn global(&self) -> bool {
-        matches!(self, Action::ToggleRecord | Action::ToggleStream | Action::Help)
+        matches!(self, Action::ToggleRecord | Action::ToggleStream | Action::Help | Action::ReplaySave | Action::PauseRecord)
     }
 }
 
@@ -120,6 +147,15 @@ impl Combo {
         s
     }
 
+    /// Taste wird gerade gehalten (für Push-to-talk).
+    pub fn held(&self, i: &egui::InputState) -> bool {
+        if self.key.is_empty() {
+            return false;
+        }
+        let Some(key) = egui::Key::from_name(&self.key) else { return false };
+        (!self.ctrl || i.modifiers.command) && (!self.shift || i.modifiers.shift) && (!self.alt || i.modifiers.alt) && i.key_down(key)
+    }
+
     pub fn pressed(&self, i: &egui::InputState) -> bool {
         if self.key.is_empty() {
             return false;
@@ -159,6 +195,18 @@ pub fn all_actions() -> Vec<Action> {
         Action::ZoomReset,
         Action::Help,
         Action::Settings,
+        Action::PushToTalk,
+        Action::PushToMute,
+        Action::MediaPlayPause,
+        Action::MediaRestart,
+        Action::MediaStop,
+        Action::MediaNext,
+        Action::MediaPrev,
+        Action::ReplaySave,
+        Action::PauseRecord,
+        Action::EditTransform,
+        Action::Multiview,
+        Action::CenterScreen,
     ]);
     v
 }
@@ -182,7 +230,12 @@ pub fn defaults() -> Vec<Binding> {
         b(Action::FitScreen, "F", true, false, false),
         b(Action::Stretch, "S", true, false, false),
         b(Action::ResetTransform, "R", true, false, false),
-        b(Action::Properties, "E", true, false, false),
+        b(Action::Properties, "P", true, false, false),
+        b(Action::EditTransform, "E", true, false, false),
+        b(Action::CenterScreen, "D", true, true, false),
+        b(Action::ReplaySave, "F8", false, false, false),
+        b(Action::PauseRecord, "F9", false, true, false),
+        b(Action::Multiview, "M", true, true, true),
         b(Action::Filters, "F", true, true, false),
         b(Action::OnAir, "O", true, false, false),
         b(Action::Fullscreen, "F11", false, false, false),
@@ -200,9 +253,19 @@ pub fn defaults() -> Vec<Binding> {
 
 /// Ergänzt fehlende Aktionen (z. B. nach einem Update) mit ihrer Standardbelegung.
 pub fn fill_defaults(list: &mut Vec<Binding>) {
+    // Ab v6: Strg+E ist wie in OBS „Transformieren bearbeiten“, Eigenschaften auf Strg+P.
+    if !list.iter().any(|b| b.action == Action::EditTransform) {
+        for b in list.iter_mut() {
+            if b.action == Action::Properties && b.combo == Combo::new("E", true, false, false) {
+                b.combo = Combo::new("P", true, false, false);
+            }
+        }
+    }
     for d in defaults() {
         if !list.iter().any(|b| b.action == d.action) {
-            list.push(d);
+            // Taste schon anders belegt: neue Aktion ohne Taste anlegen.
+            let taken = list.iter().any(|b| b.combo == d.combo);
+            list.push(if taken { Binding { action: d.action, combo: Combo::default() } } else { d });
         }
     }
 }

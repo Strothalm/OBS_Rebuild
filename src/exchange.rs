@@ -139,42 +139,132 @@ pub fn to_obs(p: &Project, name: &str) -> Value {
         let mut items = Vec::new();
         for (ii, it) in sc.items.iter().enumerate() {
             let key = format!("{}|{}", it.kind.key(), if matches!(it.kind, SourceKind::Color { .. } | SourceKind::Text { .. }) { it.id } else { 0 });
-            let (src_name, src_uuid) = by_key
+            // Verschachtelte Szene: verweist in OBS direkt auf die Szene.
+            let scene_ref = if let SourceKind::SceneRef { scene } = &it.kind {
+                p.scenes.iter().position(|x| x.id == *scene).map(|i| (scene_names[i].clone(), uuid_from(p.scenes[i].id, salt ^ 0x5CE)))
+            } else {
+                None
+            };
+            if matches!(it.kind, SourceKind::SceneRef { .. }) && scene_ref.is_none() {
+                continue;
+            }
+            let (src_name, src_uuid) = if let Some(r) = scene_ref { r } else { by_key
                 .entry(key)
                 .or_insert_with(|| {
                     let n = unique(&it.name);
                     let u = uuid_from(it.id, salt);
                     let (id, ver, settings) = match &it.kind {
-                        SourceKind::Monitor { index } => (
+                        SourceKind::Monitor { index, cursor } => (
                             "monitor_capture",
                             "monitor_capture",
-                            json!({ "monitor": index.saturating_sub(1), "capture_cursor": true, "method": 0 }),
+                            json!({ "monitor": index.saturating_sub(1), "capture_cursor": cursor, "method": 0 }),
                         ),
-                        SourceKind::Window { title, process } => (
+                        SourceKind::Window { title, process, cursor, client_area } => (
                             "window_capture",
                             "window_capture",
-                            json!({ "window": format!("{}::{}", title.replace(':', "#3A"), process), "cursor": true, "method": 0, "priority": 2 }),
+                            json!({ "window": obs_window(title, process), "cursor": cursor, "client_area": client_area, "method": 0, "priority": 2 }),
                         ),
-                        SourceKind::Webcam { name, .. } => (
+                        SourceKind::Webcam { name, res, fps, .. } => (
                             "dshow_input",
                             "dshow_input",
-                            json!({ "video_device_id": format!("{name}:"), "res_type": 0 }),
+                            match res {
+                                Some((w, h)) => json!({
+                                    "video_device_id": format!("{name}:"),
+                                    "res_type": 1,
+                                    "resolution": format!("{w}x{h}"),
+                                    "frame_interval": if *fps > 0 { 10_000_000 / *fps as i64 } else { -1 }
+                                }),
+                                None => json!({ "video_device_id": format!("{name}:"), "res_type": 0 }),
+                            },
                         ),
                         SourceKind::Image { path } => ("image_source", "image_source", json!({ "file": path })),
-                        SourceKind::Text { text, size, color, shadow } => (
+                        SourceKind::Text { text, size, color, shadow, ext } => ("text_gdiplus", "text_gdiplus_v3", obs_text(text, *size, *color, *shadow, ext)),
+                        SourceKind::Clock(c) => (
                             "text_gdiplus",
                             "text_gdiplus_v3",
+                            obs_text(&crate::sources::clock::text_at(c, chrono::Local::now(), 0), c.size, c.color, c.shadow, &c.ext),
+                        ),
+                        SourceKind::Media(m) if m.files.len() > 1 => (
+                            "vlc_source",
+                            "vlc_source",
                             json!({
-                                "text": text,
-                                "font": { "face": "Segoe UI", "size": size.round() as i64, "style": "Bold", "flags": 1 },
-                                "color": obs_color(*color),
-                                "opacity": 100,
-                                "align": "center",
-                                "outline": shadow,
-                                "outline_size": 2,
-                                "outline_color": 0xFF00_0000u64
+                                "playlist": m.files.iter().map(|f| json!({ "value": f, "hidden": false, "selected": false })).collect::<Vec<_>>(),
+                                "loop": m.looping,
+                                "shuffle": m.shuffle,
+                                "playback_behavior": if m.restart_on_active { "stop_restart" } else { "always_play" }
                             }),
                         ),
+                        SourceKind::Media(m) => {
+                            let f = m.files.first().cloned().unwrap_or_default();
+                            let url = crate::sources::media::is_url(&f);
+                            (
+                                "ffmpeg_source",
+                                "ffmpeg_source",
+                                json!({
+                                    "is_local_file": !url,
+                                    "local_file": if url { String::new() } else { f.clone() },
+                                    "input": if url { f } else { String::new() },
+                                    "looping": m.looping,
+                                    "restart_on_activate": m.restart_on_active,
+                                    "clear_on_media_end": m.hide_at_end,
+                                    "close_when_inactive": m.close_when_inactive,
+                                    "hw_decode": m.hw_decode,
+                                    "speed_percent": m.speed,
+                                    "reconnect_delay_sec": m.reconnect_s
+                                }),
+                            )
+                        }
+                        SourceKind::Slideshow(c) => (
+                            "slideshow",
+                            "slideshow",
+                            json!({
+                                "files": c.files.iter().map(|f| json!({ "value": f, "hidden": false, "selected": false })).collect::<Vec<_>>(),
+                                "slide_time": c.interval_ms,
+                                "transition_speed": c.transition_ms,
+                                "transition": match c.transition {
+                                    crate::model::SlideTransition::Cut => "cut",
+                                    crate::model::SlideTransition::Fade => "fade",
+                                    crate::model::SlideTransition::Slide => "slide",
+                                    crate::model::SlideTransition::Swipe => "swipe",
+                                },
+                                "loop": c.looping,
+                                "hide": c.hide_when_done,
+                                "randomize": c.shuffle,
+                                "slide_mode": if c.manual { "mode_manual" } else { "mode_auto" },
+                                "playback_behavior": match c.visibility {
+                                    crate::model::Visibility::Continue => "always_play",
+                                    crate::model::Visibility::Pause => "pause_unpause",
+                                    crate::model::Visibility::Restart => "stop_restart",
+                                }
+                            }),
+                        ),
+                        SourceKind::Game(g) => (
+                            "game_capture",
+                            "game_capture",
+                            match &g.window {
+                                Some((t, pr)) => json!({ "capture_mode": "window", "window": obs_window(t, pr), "capture_cursor": g.cursor }),
+                                None => json!({ "capture_mode": "any_fullscreen", "capture_cursor": g.cursor }),
+                            },
+                        ),
+                        SourceKind::Browser(b) => {
+                            let local = !b.url.contains("://");
+                            (
+                                "browser_source",
+                                "browser_source",
+                                json!({
+                                    "url": if local { String::new() } else { b.url.clone() },
+                                    "is_local_file": local,
+                                    "local_file": if local { b.url.clone() } else { String::new() },
+                                    "width": b.width,
+                                    "height": b.height,
+                                    "shutdown": b.shutdown_when_hidden,
+                                    "restart_when_active": b.refresh_on_active
+                                }),
+                            )
+                        }
+                        SourceKind::AudioIn { device, .. } => ("wasapi_input_capture", "wasapi_input_capture", json!({ "device_id": device.clone().unwrap_or_else(|| "default".into()) })),
+                        SourceKind::AudioOut { device, .. } => ("wasapi_output_capture", "wasapi_output_capture", json!({ "device_id": device.clone().unwrap_or_else(|| "default".into()) })),
+                        SourceKind::SceneRef { .. } => ("scene", "scene", json!({})),
                         SourceKind::Color { color } => (
                             "color_source",
                             "color_source_v3",
@@ -194,7 +284,7 @@ pub fn to_obs(p: &Project, name: &str) -> Value {
                     sources.push(obs_source(&n, &u, id, ver, settings));
                     (n, u)
                 })
-                .clone();
+                .clone() };
             items.push(json!({
                 "name": src_name,
                 "source_uuid": src_uuid,
@@ -272,8 +362,12 @@ pub fn to_obs(p: &Project, name: &str) -> Value {
                 }
                 (format!("AuxAudioDevice{aux}"), "wasapi_input_capture", device.clone())
             }
-            TrackKind::Network { .. } => continue,
+            TrackKind::Network { .. } | TrackKind::Media { .. } => continue,
         };
+        // Audioquellen einer Szene stecken dort bereits als Quelle.
+        if t.source_uid.is_some() {
+            continue;
+        }
         let mut src = obs_source(&t.name, &uuid_from(t.id, salt ^ 0xA0D), id, id, json!({ "device_id": dev.unwrap_or_else(|| "default".into()) }));
         src["muted"] = json!(t.muted);
         src["monitoring_type"] = json!(if t.monitor { 2 } else { 0 });
@@ -281,6 +375,50 @@ pub fn to_obs(p: &Project, name: &str) -> Value {
         out[slot] = src;
     }
     out
+}
+
+fn obs_window(title: &str, process: &str) -> String {
+    format!("{}::{}", title.replace(':', "#3A"), process)
+}
+
+/// Einstellungen einer OBS-Textquelle (GDI+).
+fn obs_text(text: &str, size: f32, color: [u8; 4], shadow: bool, ext: &crate::model::TextExt) -> serde_json::Value {
+    use crate::model::{HAlign, TextCase, VAlign};
+    let face = if ext.font.is_empty() {
+        "Segoe UI".to_string()
+    } else {
+        std::path::Path::new(&ext.font).file_stem().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| "Segoe UI".into())
+    };
+    let mut v = json!({
+        "text": text,
+        "font": { "face": face, "size": size.round() as i64, "style": "Bold", "flags": 1 },
+        "color": obs_color(color),
+        "opacity": (color[3] as u32 * 100 / 255),
+        "align": match ext.align { HAlign::Left => "left", HAlign::Center => "center", HAlign::Right => "right" },
+        "valign": match ext.valign { VAlign::Top => "top", VAlign::Middle => "center", VAlign::Bottom => "bottom" },
+        "outline": ext.outline || shadow,
+        "outline_size": if ext.outline { ext.outline_size.round() as i64 } else { 2 },
+        "outline_color": obs_color(ext.outline_color),
+        "transform": match ext.case { TextCase::None => 0, TextCase::Upper => 1, TextCase::Lower => 2, TextCase::Title => 3 },
+        "vertical": ext.vertical,
+        "gradient": ext.gradient,
+        "gradient_color": obs_color(ext.color2),
+        "gradient_opacity": (ext.color2[3] as u32 * 100 / 255),
+        "bk_color": obs_color(ext.bg),
+        "bk_opacity": (ext.bg[3] as u32 * 100 / 255),
+        "antialiasing": ext.antialias,
+        "read_from_file": !ext.from_file.is_empty(),
+        "file": ext.from_file,
+        "chatlog": ext.chatlog,
+        "chatlog_lines": ext.chatlog_lines
+    });
+    if let Some((w, h)) = ext.extents {
+        v["extents"] = json!(true);
+        v["extents_cx"] = json!(w);
+        v["extents_cy"] = json!(h);
+        v["extents_wrap"] = json!(ext.wrap);
+    }
+    v
 }
 
 // ---------------------------------------------------------------- mlgrt-Paket
