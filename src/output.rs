@@ -301,6 +301,10 @@ pub struct Profile {
     pub speed: Speed,
     pub audio_kbps: u32,
     pub live: bool,
+    pub with_video: bool,
+    pub with_audio: bool,
+    /// Eigene Bildgröße (z. B. Sicherungsaufnahme eines einzelnen Signals).
+    pub size: Option<(u32, u32)>,
 }
 
 impl Profile {
@@ -315,6 +319,9 @@ impl Profile {
             speed: s.out.speed,
             audio_kbps: s.out.audio_kbps,
             live: true,
+            with_video: true,
+            with_audio: true,
+            size: None,
         }
     }
     pub fn recording(s: &Settings) -> Self {
@@ -327,6 +334,9 @@ impl Profile {
             speed: s.out.speed,
             audio_kbps: s.out.audio_kbps.max(160),
             live: false,
+            with_video: true,
+            with_audio: true,
+            size: None,
         }
     }
 
@@ -408,6 +418,8 @@ pub struct FfmpegSink {
     video_tx: Option<Sender<Vec<u8>>>,
     audio_tx: Option<Sender<Vec<u8>>>,
     child: Arc<Mutex<std::process::Child>>,
+    /// Zweiter ffmpeg bei Stream-Verzögerung.
+    second: Option<Arc<Mutex<std::process::Child>>>,
     status: StatusRef,
     w: u32,
     h: u32,
@@ -416,65 +428,96 @@ pub struct FfmpegSink {
 impl FfmpegSink {
     pub fn start(s: &Settings, target: Target, status: StatusRef, profile: Profile) -> Result<Self, String> {
         let ffmpeg = find_ffmpeg(s).ok_or_else(|| {
-            "ffmpeg wurde nicht gefunden. Lege ffmpeg.exe neben Klarsicht.exe oder trage den Pfad in den Einstellungen ein."
-                .to_string()
+            "ffmpeg wurde nicht gefunden. Lege ffmpeg.exe neben mlgrt-Broadcast.exe oder trage den Pfad in den Einstellungen ein.".to_string()
         })?;
         let enc = ffmpeg_encoder(&ffmpeg, s.codec, profile.encoder)?;
         let port = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?.local_addr().map_err(|e| e.to_string())?.port();
         let fps = s.fps.to_string();
-        let (ow, oh) = s.output_size();
+        let (ow, oh) = profile.size.unwrap_or_else(|| s.output_size());
         let size = format!("{ow}x{oh}");
-        let mut args: Vec<String> = [
-            "-hide_banner", "-loglevel", "warning", "-stats", "-y",
-            "-thread_queue_size", "64", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &size, "-r", &fps, "-i", "pipe:0",
-            "-thread_queue_size", "1024", "-f", "f32le", "-ar", "48000", "-ac", "2",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        args.push("-i".into());
-        args.push(format!("tcp://127.0.0.1:{port}?listen=1"));
-        args.extend(["-map", "0:v", "-map", "1:a", "-c:v", enc, "-pix_fmt", if enc.ends_with("qsv") { "nv12" } else { "yuv420p" }].iter().map(|s| s.to_string()));
-        args.extend(profile.args(enc, s.fps));
-        let ab = format!("{}k", profile.audio_kbps.clamp(64, 320));
-        args.extend(["-c:a", "aac", "-b:a", &ab, "-ar", "48000"].iter().map(|s| s.to_string()));
+        let sv = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        let mut args = sv(&["-hide_banner", "-loglevel", "warning", "-stats", "-y"]);
+        if profile.with_video {
+            args.extend(sv(&["-thread_queue_size", "64", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &size, "-r", &fps, "-i", "pipe:0"]));
+        }
+        if profile.with_audio {
+            args.extend(sv(&["-thread_queue_size", "1024", "-f", "f32le", "-ar", "48000", "-ac", "2", "-i"]));
+            args.push(format!("tcp://127.0.0.1:{port}?listen=1"));
+        }
+        let audio_index = if profile.with_video { "1:a" } else { "0:a" };
+        if profile.with_video {
+            args.extend(sv(&["-map", "0:v", "-c:v", enc, "-pix_fmt", if enc.ends_with("qsv") { "nv12" } else { "yuv420p" }]));
+            args.extend(profile.args(enc, s.fps));
+        }
+        if profile.with_audio {
+            let ab = format!("{}k", profile.audio_kbps.clamp(64, 320));
+            args.extend(sv(&["-map", audio_index, "-c:a", "aac", "-b:a", &ab, "-ar", "48000"]));
+        }
+        let split = s.safety.split_minutes;
+        let delay = if matches!(target, Target::Stream(_)) { s.out.stream_delay_sec.min(120) } else { 0 };
+        // Ausgabe-Argumente (bei Verzögerung für den zweiten ffmpeg).
+        let mut out_args: Vec<String> = vec![];
         let label = match &target {
             Target::File(p) => {
                 let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
                 if ext == "mp4" || ext == "mov" {
                     // Fragmentiert schreiben: Datei bleibt auch bei Absturz oder Stromausfall lesbar.
-                    args.extend(["-movflags", "+frag_keyframe+empty_moov+default_base_moof"].iter().map(|s| s.to_string()));
+                    args.extend(sv(&["-movflags", "+frag_keyframe+empty_moov+default_base_moof"]));
                 }
-                args.push(p.to_string_lossy().to_string());
-                p.to_string_lossy().to_string()
+                if split > 0 {
+                    // In Teile aufteilen: „Name 001.mkv“, „Name 002.mkv“ …
+                    let secs = (split * 60).to_string();
+                    let fmt = match ext.as_str() {
+                        "mp4" => "mp4",
+                        "mov" => "mov",
+                        "flv" => "flv",
+                        _ => "matroska",
+                    };
+                    if profile.with_video {
+                        args.extend(sv(&["-force_key_frames", &format!("expr:gte(t,n_forced*{secs})")]));
+                    }
+                    args.extend(sv(&["-f", "segment", "-segment_time", &secs, "-reset_timestamps", "1", "-segment_format", fmt]));
+                    let stem = p.file_stem().map(|x| x.to_string_lossy().replace('%', "%%")).unwrap_or_default();
+                    let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+                    let pattern = dir.join(format!("{stem} %03d.{ext}"));
+                    args.push(pattern.to_string_lossy().to_string());
+                    format!("{} (Teile à {split} Min.)", p.display())
+                } else {
+                    args.push(p.to_string_lossy().to_string());
+                    p.to_string_lossy().to_string()
+                }
             }
             Target::Stream(urls) => {
                 if urls.len() == 1 {
                     let u = &urls[0];
-                    args.extend(["-f".to_string(), muxer(u).to_string()]);
+                    out_args.extend(["-f".to_string(), muxer(u).to_string()]);
                     if protocol(u) == "srt" || protocol(u) == "udp" {
-                        args.extend(["-mpegts_flags".to_string(), "+resend_headers".to_string()]);
+                        out_args.extend(["-mpegts_flags".to_string(), "+resend_headers".to_string()]);
                     }
-                    args.push(u.clone());
+                    out_args.push(u.clone());
                 } else {
                     // Einmal kodieren, an alle Ziele senden. Fällt ein Ziel aus, laufen die anderen weiter.
-                    let tee = urls
-                        .iter()
-                        .map(|u| format!("[f={}:onfail=ignore]{}", muxer(u), u.replace('|', "%7C")))
-                        .collect::<Vec<_>>()
-                        .join("|");
-                    args.extend(["-flags".into(), "+global_header".into(), "-f".into(), "tee".into(), tee]);
+                    let tee = urls.iter().map(|u| format!("[f={}:onfail=ignore]{}", muxer(u), u.replace('|', "%7C"))).collect::<Vec<_>>().join("|");
+                    out_args.extend(["-flags".into(), "+global_header".into(), "-f".into(), "tee".into(), tee]);
                 }
-                if urls.len() == 1 {
+                let l = if urls.len() == 1 {
                     redact(&urls[0])
                 } else {
                     format!("{} Ziele: {}", urls.len(), urls.iter().map(|u| redact(u)).collect::<Vec<_>>().join(", "))
+                };
+                if delay > 0 {
+                    // Erst kodieren, dann verzögert unverändert weitergeben.
+                    args.extend(sv(&["-f", "mpegts", "pipe:1"]));
+                    format!("{l} · {delay} s verzögert")
+                } else {
+                    args.extend(out_args.clone());
+                    l
                 }
             }
         };
 
         let mut cmd = Command::new(&ffmpeg);
-        cmd.args(&args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+        cmd.args(&args).stdin(Stdio::piped()).stdout(if delay > 0 { Stdio::piped() } else { Stdio::null() }).stderr(Stdio::piped());
         no_window(&mut cmd);
         let mut child = cmd.spawn().map_err(|e| format!("ffmpeg lässt sich nicht starten: {e}"))?;
         let mut stdin = child.stdin.take().unwrap();
@@ -484,42 +527,115 @@ impl FfmpegSink {
             *st = SinkStatus { running: true, started: Some(Instant::now()), target: format!("{label} ({enc})"), ..Default::default() };
         }
 
+        // Verzögerung: zweiter ffmpeg sendet die kodierten Daten nach `delay` Sekunden.
+        let mut second: Option<Arc<Mutex<std::process::Child>>> = None;
+        if delay > 0 {
+            let mut c2 = Command::new(&ffmpeg);
+            c2.args(sv(&["-hide_banner", "-loglevel", "warning", "-fflags", "+genpts", "-probesize", "2M", "-analyzeduration", "1500000", "-f", "mpegts", "-i", "pipe:0", "-map", "0", "-c", "copy"]))
+                .args(&out_args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            no_window(&mut c2);
+            let mut ch2 = c2.spawn().map_err(|e| format!("ffmpeg (Verzögerung) lässt sich nicht starten: {e}"))?;
+            let mut in2 = ch2.stdin.take().unwrap();
+            let mut err2 = ch2.stderr.take().unwrap();
+            let mut out1 = child.stdout.take().unwrap();
+            let queue: Arc<Mutex<std::collections::VecDeque<(Instant, Vec<u8>)>>> = Arc::new(Mutex::new(Default::default()));
+            let q = queue.clone();
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let d2 = done.clone();
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; 64 * 1024];
+                while let Ok(n) = out1.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    q.lock().push_back((Instant::now(), buf[..n].to_vec()));
+                }
+                d2.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            let st = status.clone();
+            let wait = Duration::from_secs(delay as u64);
+            std::thread::spawn(move || loop {
+                let next = {
+                    let mut q = queue.lock();
+                    match q.front() {
+                        Some((t, _)) if t.elapsed() >= wait => q.pop_front().map(|x| x.1),
+                        _ => None,
+                    }
+                };
+                match next {
+                    Some(chunk) => {
+                        if in2.write_all(&chunk).is_err() {
+                            st.lock().running = false;
+                            break;
+                        }
+                    }
+                    None => {
+                        if done.load(std::sync::atomic::Ordering::Relaxed) && queue.lock().is_empty() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            });
+            let st = status.clone();
+            std::thread::spawn(move || {
+                let mut all = String::new();
+                let _ = err2.read_to_string(&mut all);
+                let last = all.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").to_string();
+                let mut s = st.lock();
+                if s.running {
+                    s.error = Some(if last.is_empty() { "Verbindung zum Stream-Ziel beendet".into() } else { last });
+                }
+                s.running = false;
+            });
+            second = Some(Arc::new(Mutex::new(ch2)));
+        }
+
         let (video_tx, video_rx): (Sender<Vec<u8>>, Receiver<Vec<u8>>) = bounded(3);
         let (audio_tx, audio_rx): (Sender<Vec<u8>>, Receiver<Vec<u8>>) = bounded(400);
 
         let st = status.clone();
-        std::thread::spawn(move || {
-            for frame in video_rx {
-                if stdin.write_all(&frame).is_err() {
-                    st.lock().running = false;
-                    break;
-                }
-            }
-        });
-        let st = status.clone();
-        std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(15);
-            let mut sock = loop {
-                match std::net::TcpStream::connect(("127.0.0.1", port)) {
-                    Ok(s) => break s,
-                    Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-                    Err(e) => {
-                        let mut s = st.lock();
-                        s.error = Some(format!("Audio-Verbindung zu ffmpeg fehlgeschlagen: {e}"));
-                        s.running = false;
-                        return;
+        if profile.with_video {
+            std::thread::spawn(move || {
+                for frame in video_rx {
+                    if stdin.write_all(&frame).is_err() {
+                        st.lock().running = false;
+                        break;
                     }
                 }
-            };
-            let _ = sock.set_nodelay(true);
-            // Was vor dem Verbindungsaufbau aufgelaufen ist, verwerfen (sonst Versatz).
-            while audio_rx.try_recv().is_ok() {}
-            for block in audio_rx {
-                if sock.write_all(&block).is_err() {
-                    break;
+            });
+        } else {
+            drop(stdin);
+        }
+        let st = status.clone();
+        if profile.with_audio {
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                let mut sock = loop {
+                    match std::net::TcpStream::connect(("127.0.0.1", port)) {
+                        Ok(s) => break s,
+                        Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+                        Err(e) => {
+                            let mut s = st.lock();
+                            s.error = Some(format!("Audio-Verbindung zu ffmpeg fehlgeschlagen: {e}"));
+                            s.running = false;
+                            return;
+                        }
+                    }
+                };
+                let _ = sock.set_nodelay(true);
+                // Was vor dem Verbindungsaufbau aufgelaufen ist, verwerfen (sonst Versatz).
+                while audio_rx.try_recv().is_ok() {}
+                for block in audio_rx {
+                    if sock.write_all(&block).is_err() {
+                        break;
+                    }
                 }
-            }
-        });
+            });
+        }
         let st = status.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
@@ -553,9 +669,10 @@ impl FfmpegSink {
         });
 
         Ok(Self {
-            video_tx: Some(video_tx),
-            audio_tx: Some(audio_tx),
+            video_tx: if profile.with_video { Some(video_tx) } else { None },
+            audio_tx: if profile.with_audio { Some(audio_tx) } else { None },
             child: Arc::new(Mutex::new(child)),
+            second,
             status,
             w: ow,
             h: oh,
@@ -588,8 +705,14 @@ impl Sink for FfmpegSink {
         self.video_tx.take();
         self.audio_tx.take();
         let child = self.child.clone();
+        let second = self.second.clone();
         let status = self.status.clone();
         std::thread::spawn(move || {
+            if let Some(c2) = &second {
+                // Bei verzögertem Stream nicht auf den Rest warten: sofort beenden.
+                let _ = child.lock().kill();
+                let _ = c2.lock().kill();
+            }
             let deadline = Instant::now() + Duration::from_secs(8);
             loop {
                 if let Ok(Some(_)) = child.lock().try_wait() {
@@ -792,10 +915,14 @@ mod ffmpeg_tests {
 
     /// Schickt 3 Sekunden Testbild und Ton durch ffmpeg. Läuft nur, wenn ffmpeg vorhanden ist.
     fn feed(sink: &mut dyn Sink, s: &Settings) {
+        feed_for(sink, s, 3);
+    }
+
+    fn feed_for(sink: &mut dyn Sink, s: &Settings, secs: u32) {
         let frame = vec![128u8; (s.width * s.height * 4) as usize];
         let audio: Vec<f32> = (0..960).map(|i| ((i as f32) * 0.05).sin() * 0.3).collect();
         let t0 = Instant::now();
-        for i in 0..(s.fps * 3) {
+        for i in 0..(s.fps * secs) {
             sink.video(&frame, s.width, s.height, t0.elapsed());
             for _ in 0..(100 / s.fps).max(1) {
                 sink.audio(&audio);
@@ -813,6 +940,7 @@ mod ffmpeg_tests {
         s.height = 360;
         s.fps = 30;
         s.bitrate_kbps = 1500;
+        s.safety.split_minutes = 0;
         find_ffmpeg(&s)?;
         Some(s)
     }
@@ -837,6 +965,53 @@ mod ffmpeg_tests {
         let streams = String::from_utf8_lossy(&out.stdout).to_string();
         let _ = std::fs::remove_file(&path);
         assert!(streams.contains("video") && streams.contains("audio"), "Streams: {streams:?}, Fehler: {:?}", status.lock().error);
+    }
+
+    #[test]
+    fn split_recording_writes_numbered_parts() {
+        let Some(mut s) = settings() else { return };
+        s.safety.split_minutes = 1;
+        let dir = std::env::temp_dir().join(format!("mlgrt-split-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status: StatusRef = Arc::new(Mutex::new(SinkStatus::default()));
+        let mut sink = FfmpegSink::start(&s, Target::File(dir.join("Teil.mkv")), status.clone(), Profile::recording(&s)).unwrap();
+        feed(&mut sink, &s);
+        Box::new(sink).stop();
+        let t = Instant::now();
+        while status.lock().running && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let first = dir.join("Teil 000.mkv");
+        assert!(first.exists(), "erster Teil fehlt: {:?}", std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delayed_stream_arrives_later() {
+        let Some(mut s) = settings() else { return };
+        s.out.stream_delay_sec = 2;
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        let url = format!("udp://{}", sock.local_addr().unwrap());
+        let status: StatusRef = Arc::new(Mutex::new(SinkStatus::default()));
+        let mut sink = FfmpegSink::start(&s, Target::Stream(vec![url]), status.clone(), Profile::stream(&s)).unwrap();
+        let start = Instant::now();
+        let h = std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(9) {
+                if sock.recv(&mut buf).is_ok() {
+                    return Some(t.elapsed());
+                }
+            }
+            None
+        });
+        feed_for(&mut sink, &s, 7);
+        let first = h.join().unwrap();
+        Box::new(sink).stop();
+        let first = first.expect("nichts angekommen");
+        assert!(first >= Duration::from_millis(1800), "zu früh angekommen: {first:?}");
+        let _ = start;
     }
 
     #[test]

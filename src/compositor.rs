@@ -223,7 +223,7 @@ fn run(shared: Arc<Shared>) {
         let now = Instant::now();
         // --- Momentaufnahme des Projekts (Lock nur kurz halten)
         let studio_id = *shared.studio_scene.lock();
-        let (cw, ch, fps, scene, suspend, other_kinds, studio_scene, settings_trans, out_size, downscale, record_dir) = {
+        let (cw, ch, fps, scene, suspend, other_kinds, studio_scene, settings_trans, out_size, downscale, record_dir, shares) = {
             let p = shared.project.read();
             let s = &p.settings;
             let scene: Scene = p.active_scene().cloned().unwrap_or_else(|| Scene::new(0, String::new()));
@@ -246,6 +246,7 @@ fn run(shared: Arc<Shared>) {
                 s.output_size(),
                 s.out.downscale,
                 s.record_dir.clone(),
+                if s.feeds.enabled { s.feeds.shares.iter().map(|x| (x.name.clone(), x.source.clone())).collect::<Vec<_>>() } else { vec![] },
             )
         };
         let frame_dur = Duration::from_secs_f64(1.0 / fps as f64);
@@ -298,6 +299,27 @@ fn run(shared: Arc<Shared>) {
         for k in &other_kinds {
             pt.mgr.need(k);
         }
+        // Zusätzlich laufende Quellen (z. B. Szene vor dem Fehlerscreen) für den Wächter.
+        {
+            let kinds = shared.keep_alive.lock().clone();
+            let mut ks = shared.keep_slots.lock();
+            ks.clear();
+            for k in &kinds {
+                if let Some(slot) = pt.mgr.need(k) {
+                    ks.insert(k.key(), slot);
+                }
+            }
+        }
+        // Superquelle: freigegebene Signale laufen immer und werden für das Netz bereitgestellt.
+        if !shares.is_empty() {
+            let mut fs = shared.feeds.slots.lock();
+            fs.clear();
+            for (name, kind) in &shares {
+                if let Some(slot) = pt.mgr.need(kind) {
+                    fs.insert(name.clone(), slot);
+                }
+            }
+        }
         pt.mgr.collect(!suspend);
         let used = std::mem::take(&mut pt.used);
         pt.caches.retain(|k, _| used.contains(k));
@@ -346,6 +368,13 @@ fn run(shared: Arc<Shared>) {
             pt.shrink(&src, cw, ch, &mut out_buf, out_size.0, out_size.1, downscale);
             canvas = src;
             shared.outputs.lock().push_video(&out_buf, out_size.0, out_size.1, ts);
+        }
+        // Programmbild für Zuschauer im Netz (nur, solange jemand zusieht).
+        if shared.feeds.program_wanted.load(Ordering::Relaxed) {
+            shared.feeds.program.put_with(cw, ch, false, |d| {
+                d.clear();
+                d.extend_from_slice(&canvas);
+            });
         }
         if shared.screenshot.swap(false, Ordering::Relaxed) {
             let data = canvas.clone();

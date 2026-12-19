@@ -135,6 +135,7 @@ fn build_input(host: &cpal::Host, kind: &TrackKind, ring: Arc<Mutex<Ring>>) -> R
             let c = d.default_output_config().map_err(|e| e.to_string())?;
             (d, c)
         }
+        TrackKind::Network { .. } => return Err("Netzwerk-Ton wird gesondert gestartet".into()),
     };
     let channels = cfg.channels() as usize;
     let rate = cfg.sample_rate() as f64;
@@ -242,6 +243,16 @@ struct Input {
     ring: Arc<Mutex<Ring>>,
     _stream: Option<cpal::Stream>,
     retry_at: Option<Instant>,
+    /// Netzwerk-Ton: Stopp-Signal und Zustand der Verbindung.
+    net: Option<(Arc<std::sync::atomic::AtomicBool>, Arc<Mutex<String>>)>,
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        if let Some((stop, _)) = &self.net {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 pub fn spawn(shared: Arc<Shared>) {
@@ -277,7 +288,30 @@ fn run(shared: Arc<Shared>) {
                 ring: Arc::new(Mutex::new(Ring::new(OUT_RATE, OUT_RATE, 200.0))),
                 _stream: None,
                 retry_at: Some(Instant::now()),
+                net: None,
             });
+            if let TrackKind::Network { host, feed, code } = &t.kind {
+                if entry.net.is_none() {
+                    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let status = Arc::new(Mutex::new(String::new()));
+                    *entry.ring.lock() = Ring::new(OUT_RATE, OUT_RATE, 250.0);
+                    let ring = entry.ring.clone();
+                    crate::feeds::start_audio(host.clone(), feed.clone(), code.clone(), stop.clone(), status.clone(), move |pcm| {
+                        ring.lock().push_interleaved(pcm, 2)
+                    });
+                    entry.net = Some((stop, status));
+                }
+                if let Some((_, status)) = &entry.net {
+                    let msg = status.lock().clone();
+                    let mut a = shared.audio.lock();
+                    if msg.is_empty() {
+                        a.device_errors.remove(&t.id);
+                    } else {
+                        a.device_errors.insert(t.id, msg);
+                    }
+                }
+                continue;
+            }
             if entry._stream.is_none() && entry.retry_at.is_some_and(|r| Instant::now() >= r) {
                 match build_input(&host, &t.kind, entry.ring.clone()) {
                     Ok(s) => {
@@ -302,6 +336,8 @@ fn run(shared: Arc<Shared>) {
             monitor_stream = None;
         }
 
+        // Welche Ton-Feeds hört gerade jemand im Netzwerk?
+        let audio_feeds = shared.feeds.audio_wanted();
         // Mischen.
         master.fill(0.0);
         mon.fill(0.0);
@@ -332,6 +368,12 @@ fn run(shared: Arc<Shared>) {
                     *o += *s;
                 }
             }
+            if !audio_feeds.is_empty() {
+                let name = format!("Ton: {}", t.name);
+                if audio_feeds.contains(&name) {
+                    shared.feeds.push_audio(&name, &buf);
+                }
+            }
             if t.id == spec_track {
                 for fr in buf.chunks_exact(2) {
                     spec_hist.push_back((fr[0] + fr[1]) * 0.5);
@@ -348,6 +390,9 @@ fn run(shared: Arc<Shared>) {
             mm.peak[1] = mm.peak[1].max(fr[1].abs());
         }
         shared.outputs.lock().push_audio(&master);
+        if audio_feeds.iter().any(|f| f == crate::feeds::PROGRAM_AUDIO) {
+            shared.feeds.push_audio(crate::feeds::PROGRAM_AUDIO, &master);
+        }
 
         while spec_hist.len() > 2048 {
             spec_hist.pop_front();

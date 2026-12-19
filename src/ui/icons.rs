@@ -263,6 +263,7 @@ pub fn for_kind(kind: &crate::model::SourceKind) -> Icon {
         K::Text { .. } => Icon::Text,
         K::Color { .. } => Icon::Color,
         K::TestPattern => Icon::Pattern,
+        K::Network { .. } => Icon::Link,
     }
 }
 

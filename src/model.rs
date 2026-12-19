@@ -27,6 +27,8 @@ pub enum SourceKind {
     Color { color: [u8; 4] },
     /// Bewegtes Testbild, nützlich zum Ausprobieren.
     TestPattern,
+    /// Live-Bild von einer Superquelle im Netzwerk.
+    Network { host: String, feed: String, #[serde(default)] code: String },
 }
 
 impl SourceKind {
@@ -39,6 +41,7 @@ impl SourceKind {
             SourceKind::Text { .. } => "Text",
             SourceKind::Color { .. } => "Farbe",
             SourceKind::TestPattern => "Testbild",
+            SourceKind::Network { .. } => "Superquelle (Netzwerk)",
         }
     }
 
@@ -216,11 +219,14 @@ pub struct Scene {
     pub transition_override: Option<u64>,
     #[serde(default)]
     pub color_tag: Option<[u8; 3]>,
+    /// Diese Szene ist der Fehlerscreen: Bei Signalausfall wird automatisch hierher geschaltet.
+    #[serde(default)]
+    pub error_screen: bool,
 }
 
 impl Scene {
     pub fn new(id: u64, name: String) -> Self {
-        Self { id, name, items: vec![], groups: vec![], transition_override: None, color_tag: None }
+        Self { id, name, items: vec![], groups: vec![], transition_override: None, color_tag: None, error_screen: false }
     }
     /// Ist die Quelle sichtbar (auch ihre Gruppe)?
     pub fn item_visible(&self, it: &Item) -> bool {
@@ -239,6 +245,8 @@ pub enum TrackKind {
     Input { device: Option<String> },
     /// Systemton (Loopback eines Ausgabegeräts). `None` = Standardgerät.
     Desktop { device: Option<String> },
+    /// Ton von einer Superquelle im Netzwerk.
+    Network { host: String, feed: String, #[serde(default)] code: String },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -529,6 +537,151 @@ pub struct Settings {
     pub look: LookCfg,
     #[serde(default)]
     pub hotkeys: Vec<crate::hotkeys::Binding>,
+    #[serde(default)]
+    pub feeds: FeedCfg,
+    /// Wofür dieser Rechner eingesetzt wird. `None` = beim Start fragen.
+    #[serde(default)]
+    pub role: Option<Role>,
+    #[serde(default = "yes")]
+    pub ask_role: bool,
+    #[serde(default)]
+    pub safety: SafetyCfg,
+}
+
+/// Sicherheitsfunktionen für den Dauerbetrieb.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SafetyCfg {
+    /// Nach so vielen Sekunden ohne Signal auf den Fehlerscreen schalten (0 = aus).
+    pub signal_timeout_sec: f32,
+    /// Wenn das Signal wieder da ist, zur vorherigen Szene zurückschalten.
+    pub auto_return: bool,
+    /// Aufnahmen alle n Minuten in eine neue Datei schreiben (0 = aus).
+    pub split_minutes: u32,
+    /// Warnen, wenn weniger als so viele GB frei sind.
+    pub disk_warn_gb: u32,
+    /// Abgebrochenen Stream automatisch neu starten.
+    pub stream_reconnect: bool,
+    pub warn_performance: bool,
+    pub warn_sounds: bool,
+    /// Lautstärke der Warntöne 0..1.
+    pub warn_volume: f32,
+}
+
+impl Default for SafetyCfg {
+    fn default() -> Self {
+        Self {
+            signal_timeout_sec: 3.0,
+            auto_return: true,
+            split_minutes: 30,
+            disk_warn_gb: 20,
+            stream_reconnect: true,
+            warn_performance: true,
+            warn_sounds: true,
+            warn_volume: 0.6,
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub enum Role {
+    /// Nimmt alle Signale an und verteilt sie im Netzwerk.
+    Superquelle,
+    /// Holt Bilder und Ton von einer Superquelle (z. B. Beamer oder Stream).
+    Receiver,
+    /// Alles auf einem Gerät.
+    Single,
+}
+
+impl Role {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Role::Superquelle => "Superquelle",
+            Role::Receiver => "Empfänger",
+            Role::Single => "Einzelplatz",
+        }
+    }
+}
+
+/// Eine im Netzwerk freigegebene Bildquelle der Superquelle.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Share {
+    pub id: u64,
+    pub name: String,
+    pub source: SourceKind,
+    /// Zugehöriger Ton (z. B. HDMI-Ton des Capture-Sticks).
+    #[serde(default)]
+    pub audio_track: Option<u64>,
+    /// Was bei der Sicherungsaufnahme aufgenommen wird.
+    #[serde(default)]
+    pub backup: BackupMode,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub enum BackupMode {
+    /// Bild und Ton zusammen.
+    #[default]
+    Full,
+    VideoOnly,
+    AudioOnly,
+    Off,
+}
+
+impl BackupMode {
+    pub const ALL: [BackupMode; 4] = [BackupMode::Full, BackupMode::VideoOnly, BackupMode::AudioOnly, BackupMode::Off];
+    pub fn label(&self) -> &'static str {
+        match self {
+            BackupMode::Full => "Komplett (Bild + Ton)",
+            BackupMode::VideoOnly => "Nur Video",
+            BackupMode::AudioOnly => "Nur Audio",
+            BackupMode::Off => "Gar nicht",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FeedCfg {
+    /// Superquelle ist eingeschaltet.
+    pub enabled: bool,
+    pub port: u16,
+    /// Name, unter dem die Superquelle im Netzwerk erscheint.
+    pub name: String,
+    /// Optionaler Zugangscode.
+    pub code: String,
+    /// JPEG-Qualität der Übertragung (50–95).
+    pub quality: u8,
+    pub share_program: bool,
+    pub share_program_audio: bool,
+    pub shares: Vec<Share>,
+    /// Audiospuren, die einzeln freigegeben werden.
+    pub audio_tracks: Vec<u64>,
+    /// Code, mit dem dieser Rechner als Empfänger bei Superquellen anfragt.
+    pub client_code: String,
+    /// Tonspuren, die bei der Sicherung zusätzlich als WAV aufgenommen werden.
+    pub backup_tracks: Vec<u64>,
+}
+
+impl Default for FeedCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: crate::feeds::PORT,
+            name: std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "Superquelle".into()),
+            code: String::new(),
+            quality: 82,
+            share_program: true,
+            share_program_audio: true,
+            shares: vec![],
+            audio_tracks: vec![],
+            client_code: String::new(),
+            backup_tracks: vec![],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Default)]
@@ -616,6 +769,8 @@ pub struct OutputCfg {
     pub out_height: u32,
     pub downscale: ScaleFilter,
     pub monitor_device: Option<String>,
+    /// Stream-Verzögerung in Sekunden (0 = live).
+    pub stream_delay_sec: u32,
 }
 
 impl Default for OutputCfg {
@@ -631,11 +786,12 @@ impl Default for OutputCfg {
             rec_bitrate_kbps: 16000,
             rec_cq: 20,
             rec_format: RecFormat::Mp4,
-            filename: "Klarsicht %Y-%m-%d %H-%M-%S".into(),
+            filename: "mlgrt %Y-%m-%d %H-%M-%S".into(),
             out_width: 0,
             out_height: 0,
             downscale: ScaleFilter::Lanczos,
             monitor_device: None,
+            stream_delay_sec: 0,
         }
     }
 }
@@ -778,6 +934,10 @@ impl Default for Settings {
             general: GeneralCfg::default(),
             look: LookCfg::default(),
             hotkeys: crate::hotkeys::defaults(),
+            feeds: FeedCfg::default(),
+            role: None,
+            ask_role: true,
+            safety: SafetyCfg::default(),
         }
     }
 }
@@ -814,7 +974,7 @@ impl Project {
     pub fn new_item(&mut self, name: String, kind: SourceKind) -> Item {
         let (cw, ch) = (self.settings.width as f32, self.settings.height as f32);
         let (w, h, fit) = match kind {
-            SourceKind::Monitor { .. } | SourceKind::Window { .. } | SourceKind::Color { .. } | SourceKind::TestPattern => {
+            SourceKind::Monitor { .. } | SourceKind::Window { .. } | SourceKind::Color { .. } | SourceKind::TestPattern | SourceKind::Network { .. } => {
                 (cw, ch, !matches!(kind, SourceKind::Color { .. }))
             }
             SourceKind::Webcam { .. } => (cw * 0.3, cw * 0.3 * 9.0 / 16.0, true),

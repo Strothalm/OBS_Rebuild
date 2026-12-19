@@ -106,6 +106,7 @@ fn start(kind: &SourceKind, slot: Arc<SourceSlot>) -> Option<Box<dyn FnOnce() + 
             slot.set_status("Nur unter Windows verfügbar");
             None
         }
+        SourceKind::Network { host, feed, code } => Some(crate::feeds::start_video(host, feed, code, slot)),
         SourceKind::Color { .. } => None,
     }
 }

@@ -783,6 +783,19 @@ fn properties(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
             SourceKind::TestPattern => {
                 ui.label("Bewegtes Testbild");
             }
+            SourceKind::Network { host, feed, code } => {
+                egui::Grid::new("netsrc").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                    ui.label("Superquelle");
+                    ui.add(egui::TextEdit::singleline(host).desired_width(200.0));
+                    ui.end_row();
+                    ui.label("Signal");
+                    ui.add(egui::TextEdit::singleline(feed).desired_width(200.0));
+                    ui.end_row();
+                    ui.label("Code");
+                    ui.add(egui::TextEdit::singleline(code).password(true).desired_width(200.0));
+                    ui.end_row();
+                });
+            }
         }
         let status = s.slot_status(it.id);
         if !status.is_empty() {
@@ -872,11 +885,17 @@ fn mixer(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
         let (devices, current) = match &t2.kind {
             crate::model::TrackKind::Input { device } => (crate::audio::list_input_devices(), device.clone()),
             crate::model::TrackKind::Desktop { device } => (crate::audio::list_output_devices(), device.clone()),
+            crate::model::TrackKind::Network { host, feed, .. } => {
+                ui.label(RichText::new(format!("{feed} von {host}")).size(12.0));
+                (vec![], Some(String::new()))
+            }
         };
+        let is_net = matches!(t2.kind, crate::model::TrackKind::Network { .. });
         let mut pick = |d: Option<String>| match &mut t2.kind {
             crate::model::TrackKind::Input { device } | crate::model::TrackKind::Desktop { device } => *device = d,
+            crate::model::TrackKind::Network { .. } => {}
         };
-        if ui.radio(current.is_none(), "Standardgerät").clicked() {
+        if !is_net && ui.radio(current.is_none(), "Standardgerät").clicked() {
             pick(None);
             ui.close();
         }
@@ -923,6 +942,7 @@ fn mixer(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                         let icon = match t.kind {
                             crate::model::TrackKind::Input { .. } => Icon::Mic,
                             crate::model::TrackKind::Desktop { .. } => Icon::Speaker,
+                            crate::model::TrackKind::Network { .. } => Icon::Link,
                         };
                         ui.horizontal(|ui| {
                             icons::show(ui, icon, 14.0, glass::accent());
@@ -988,6 +1008,7 @@ fn mixer(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                         let icon = match t.kind {
                             crate::model::TrackKind::Input { .. } => Icon::Mic,
                             crate::model::TrackKind::Desktop { .. } => Icon::Speaker,
+                            crate::model::TrackKind::Network { .. } => Icon::Link,
                         };
                         icons::show(ui, icon, 16.0, glass::accent());
                         ui.label(RichText::new(&t.name).strong());

@@ -17,10 +17,18 @@ pub struct FrameBuf {
 }
 
 /// Ablage, in die eine laufende Quelle ihr neuestes Bild schreibt.
-#[derive(Default)]
 pub struct SourceSlot {
     pub frame: Mutex<Option<FrameBuf>>,
     pub status: Mutex<String>,
+    /// Zeitpunkt des letzten Bildes (für die Ausfallerkennung).
+    pub last: Mutex<Option<std::time::Instant>>,
+    pub created: std::time::Instant,
+}
+
+impl Default for SourceSlot {
+    fn default() -> Self {
+        Self { frame: Mutex::new(None), status: Mutex::new(String::new()), last: Mutex::new(None), created: std::time::Instant::now() }
+    }
 }
 
 impl SourceSlot {
@@ -28,10 +36,12 @@ impl SourceSlot {
         let mut f = self.frame.lock();
         let seq = f.as_ref().map(|f| f.seq + 1).unwrap_or(1);
         *f = Some(FrameBuf { w, h, data, seq, has_alpha });
+        *self.last.lock() = Some(std::time::Instant::now());
     }
 
     /// Schreibt in den vorhandenen Puffer, wenn die Größe passt (keine neue Speicheranforderung).
     pub fn put_with(&self, w: u32, h: u32, has_alpha: bool, fill: impl FnOnce(&mut Vec<u8>)) {
+        *self.last.lock() = Some(std::time::Instant::now());
         let mut f = self.frame.lock();
         match f.as_mut() {
             Some(fb) => {
@@ -112,6 +122,20 @@ pub struct Shared {
     /// Gewünschte Breite der Vorschau und der Studio-Vorschau in echten Bildschirmpixeln.
     pub preview_target: std::sync::atomic::AtomicU32,
     pub studio_target: std::sync::atomic::AtomicU32,
+    /// Sicherungsaufnahmen der Superquelle.
+    pub backups: crate::backup::Backups,
+    /// Warnungen für den Bediener.
+    pub alerts: crate::watchdog::Alerts,
+    /// Quellen, die zusätzlich laufen sollen (z. B. die der Szene vor dem Fehlerscreen).
+    pub keep_alive: Mutex<Vec<crate::model::SourceKind>>,
+    pub keep_slots: Mutex<HashMap<String, Arc<SourceSlot>>>,
+    /// Szene, zu der nach einem Signalausfall zurückgeschaltet wird.
+    pub error_return: Mutex<Option<u64>>,
+    /// Der Bediener will streamen bzw. aufnehmen (für automatisches Neu-Starten).
+    pub stream_wanted: std::sync::atomic::AtomicBool,
+    pub rec_wanted: std::sync::atomic::AtomicBool,
+    /// Superquelle und Suche im Netzwerk.
+    pub feeds: crate::feeds::Feeds,
     /// Bildschirmfoto der Ausgabe anfordern.
     pub screenshot: std::sync::atomic::AtomicBool,
 }
@@ -135,6 +159,14 @@ impl Shared {
             transition_progress: Mutex::new(None),
             screenshot: std::sync::atomic::AtomicBool::new(false),
             next_transition: Mutex::new(None),
+            feeds: Default::default(),
+            alerts: Default::default(),
+            backups: Default::default(),
+            keep_alive: Mutex::new(vec![]),
+            keep_slots: Mutex::new(HashMap::new()),
+            error_return: Mutex::new(None),
+            stream_wanted: std::sync::atomic::AtomicBool::new(false),
+            rec_wanted: std::sync::atomic::AtomicBool::new(false),
             preview_target: std::sync::atomic::AtomicU32::new(1280),
             studio_target: std::sync::atomic::AtomicU32::new(960),
         })

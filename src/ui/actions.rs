@@ -47,7 +47,10 @@ fn start_recording(s: &Arc<Shared>, st: &mut UiState) {
     let scene = scene_name(s);
     let r = output::start_recording(&mut s.outputs.lock(), &settings, &scene);
     match r {
-        Ok(path) => st.toast(format!("Aufnahme läuft: {path}"), false),
+        Ok(path) => {
+            s.rec_wanted.store(true, std::sync::atomic::Ordering::Relaxed);
+            st.toast(format!("Aufnahme läuft: {path}"), false)
+        }
         Err(e) => st.toast(e, true),
     }
 }
@@ -74,6 +77,7 @@ pub fn run(s: &Arc<Shared>, st: &mut UiState, a: Pending) {
             let r = output::start_stream(&mut s.outputs.lock(), &settings);
             match r {
                 Ok(()) => {
+                    s.stream_wanted.store(true, std::sync::atomic::Ordering::Relaxed);
                     st.toast("Stream startet …", false);
                     if settings.general.auto_record_with_stream && s.outputs.lock().rec.is_none() {
                         start_recording(s, st);
@@ -84,16 +88,19 @@ pub fn run(s: &Arc<Shared>, st: &mut UiState, a: Pending) {
             }
         }
         Pending::StopStream => {
+            s.stream_wanted.store(false, std::sync::atomic::Ordering::Relaxed);
             output::stop_stream(&mut s.outputs.lock());
             st.toast("Stream beendet", false);
             let stop_rec = s.project.read().settings.general.stop_record_with_stream;
             if st.auto_recording && stop_rec {
+                s.rec_wanted.store(false, std::sync::atomic::Ordering::Relaxed);
                 output::stop_recording(&mut s.outputs.lock());
                 st.toast("Stream beendet, Aufnahme gespeichert", false);
             }
             st.auto_recording = false;
         }
         Pending::StopRecording => {
+            s.rec_wanted.store(false, std::sync::atomic::Ordering::Relaxed);
             output::stop_recording(&mut s.outputs.lock());
             st.auto_recording = false;
             st.toast("Aufnahme gespeichert", false);

@@ -3,8 +3,10 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod audio;
+mod backup;
 mod compositor;
 mod exchange;
+mod feeds;
 mod hotkeys;
 mod model;
 mod net;
@@ -14,6 +16,7 @@ mod sources;
 mod storage;
 mod ui;
 mod vfx;
+mod watchdog;
 
 fn main() -> eframe::Result {
     let project = storage::load_project();
@@ -21,6 +24,8 @@ fn main() -> eframe::Result {
     compositor::spawn(shared.clone());
     audio::spawn(shared.clone());
     let net = net::spawn(shared.clone());
+    feeds::spawn(shared.clone());
+    watchdog::spawn(shared.clone());
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

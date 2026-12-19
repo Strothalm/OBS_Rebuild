@@ -180,6 +180,11 @@ pub fn to_obs(p: &Project, name: &str) -> Value {
                             "color_source_v3",
                             json!({ "color": obs_color(*color), "width": it.w.round() as i64, "height": it.h.round() as i64 }),
                         ),
+                        SourceKind::Network { .. } => (
+                            "color_source",
+                            "color_source_v3",
+                            json!({ "color": 0xFF20_2020u64, "width": it.w.round() as i64, "height": it.h.round() as i64 }),
+                        ),
                         SourceKind::TestPattern => (
                             "color_source",
                             "color_source_v3",
@@ -267,6 +272,7 @@ pub fn to_obs(p: &Project, name: &str) -> Value {
                 }
                 (format!("AuxAudioDevice{aux}"), "wasapi_input_capture", device.clone())
             }
+            TrackKind::Network { .. } => continue,
         };
         let mut src = obs_source(&t.name, &uuid_from(t.id, salt ^ 0xA0D), id, id, json!({ "device_id": dev.unwrap_or_else(|| "default".into()) }));
         src["muted"] = json!(t.muted);
