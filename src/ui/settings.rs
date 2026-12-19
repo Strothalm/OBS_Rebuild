@@ -185,7 +185,11 @@ pub fn show(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
                 ui.vertical(|ui| {
                     egui::ScrollArea::vertical().max_height(total_h - 60.0).auto_shrink([false, false]).show(ui, |ui| {
                         match ui_state.page {
-                            Page::General => general(ui, &mut set),
+                            Page::General => {
+                                if general(ui, &mut set) {
+                                    s.alerts.test_beep();
+                                }
+                            }
                             Page::Appearance => appearance(ui, &mut set),
                             Page::Stream => stream(ui, &mut set, &mut ui_state),
                             Page::Output => output_page(ui, &mut set, &mut ui_state),
@@ -279,7 +283,8 @@ fn apply_settings(s: &Arc<Shared>, new: &Settings, busy: bool) -> Result<(), Str
 
 // ---------------------------------------------------------------- Seiten
 
-fn general(ui: &mut Ui, set: &mut Settings) {
+fn general(ui: &mut Ui, set: &mut Settings) -> bool {
+    let mut test_beep = false;
     let g = &mut set.general;
     section(ui, "Ausgabe", |ui| {
         ui.checkbox(&mut g.confirm_stream_start, "Bestätigungsdialog beim Starten des Streams anzeigen");
@@ -299,12 +304,39 @@ fn general(ui: &mut Ui, set: &mut Settings) {
             ui.checkbox(&mut g.snap_center, "Quellen an der Mitte ausrichten");
         });
     });
+    section(ui, "Sicherheit für lange Einsätze", |ui| {
+        let sf = &mut set.safety;
+        row(ui, "Signalausfall nach", |ui| {
+            ui.add(egui::Slider::new(&mut sf.signal_timeout_sec, 1.0..=10.0).step_by(0.5).suffix(" s"));
+        });
+        note(ui, "Dann wird auf die Fehlerscreen-Szene geschaltet (Rechtsklick auf eine Szene → „Als technischen Fehlerscreen verwenden“).");
+        ui.checkbox(&mut sf.auto_return, "Zurückschalten, sobald das Signal wieder da ist");
+        ui.checkbox(&mut sf.stream_reconnect, "Abgebrochenen Stream automatisch neu starten");
+        row(ui, "Aufnahmen aufteilen alle", |ui| {
+            ui.add(egui::DragValue::new(&mut sf.split_minutes).range(0..=240).suffix(" Min."));
+            ui.label(RichText::new("0 = nicht aufteilen").size(11.0).color(glass::dim()));
+        });
+        row(ui, "Speicher-Warnung unter", |ui| {
+            ui.add(egui::DragValue::new(&mut sf.disk_warn_gb).range(1..=500).suffix(" GB"));
+        });
+        ui.checkbox(&mut sf.warn_performance, "Warnen bei Überlastung und Akkubetrieb");
+        ui.checkbox(&mut sf.warn_sounds, "Warntöne abspielen");
+        row(ui, "Lautstärke der Warntöne", |ui| {
+            ui.add(egui::Slider::new(&mut sf.warn_volume, 0.05..=1.0).custom_formatter(|v, _| format!("{:.0} %", v * 100.0)));
+            if ui.button("Test").clicked() {
+                test_beep = true;
+            }
+        });
+        note(ui, "Warntöne kommen über den Standard-Lautsprecher, unabhängig von stummgeschalteten Spuren im Mixer.");
+    });
     section(ui, "Start", |ui| {
+        ui.checkbox(&mut set.ask_role, "Bei jedem Start fragen, wofür dieser Laptop ist (Superquelle / Empfänger)");
         let mut show = !set.hide_tutorial;
         if ui.checkbox(&mut show, "Einführung beim Start anzeigen").changed() {
             set.hide_tutorial = !show;
         }
     });
+    test_beep
 }
 
 fn appearance(ui: &mut Ui, set: &mut Settings) {
@@ -332,6 +364,8 @@ fn stream(ui: &mut Ui, set: &mut Settings, us: &mut SettingsUi) {
                 ("YouTube", "rtmp://a.rtmp.youtube.com/live2"),
                 ("Kick", "rtmps://fa723fc1b171.global-contribute.live-video.net/app"),
                 ("Facebook", "rtmps://live-api-s.facebook.com:443/rtmp"),
+                ("Instagram", "rtmps://live-upload.instagram.com:443/rtmp/"),
+                ("TikTok", "rtmp://push.tiktokcdn.com/live/"),
             ] {
                 if ui.selectable_label(set.stream_server == url, name).clicked() {
                     set.stream_server = url.into();
@@ -346,6 +380,11 @@ fn stream(ui: &mut Ui, set: &mut Settings, us: &mut SettingsUi) {
             ui.toggle_value(&mut us.show_key, "Anzeigen");
         });
         note(ui, "Unterstützt: RTMP, RTMPS, SRT, RIST, UDP und WHIP (http/https, braucht ffmpeg 7.1+).");
+        note(ui, "Instagram: Server und Schlüssel stehen in Instagram unter „Live“ → „Streaming-Software“ (Live Producer).");
+        row(ui, "Verzögerung", |ui| {
+            ui.add(egui::Slider::new(&mut set.out.stream_delay_sec, 0..=60).suffix(" s"));
+        });
+        note(ui, "Die Zuschauer sehen alles so viele Sekunden später. Gut, um Pannen vor dem Stream abzufangen.");
     });
     section(ui, "Weitere Ziele (Multistream)", |ui| {
         ui.add(
@@ -595,7 +634,7 @@ fn advanced(ui: &mut Ui, set: &mut Settings) {
             ui,
             &match found {
                 Some(p) => format!("Gefunden: {}", p.display()),
-                None => "Nicht gefunden. Für Streams und ffmpeg-Aufnahmen ffmpeg.exe neben Klarsicht.exe legen.".into(),
+                None => "Nicht gefunden. Für Streams und ffmpeg-Aufnahmen ffmpeg.exe neben mlgrt-Broadcast.exe legen.".into(),
             },
         );
     });

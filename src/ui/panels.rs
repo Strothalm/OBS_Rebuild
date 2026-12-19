@@ -93,6 +93,7 @@ impl TabViewer for Viewer<'_> {
             Tab::Collab => collab(ui, self.s, self.st),
             Tab::OnAir => super::on_air::show(ui, self.s, self.st),
             Tab::Transitions => transitions(ui, self.s, self.st),
+            Tab::Superquelle => super::broadcast::panel(ui, self.s, self.st),
         }
     }
 }
@@ -460,6 +461,10 @@ fn scenes(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                     let g = p.text(Pos2::new(x, rect.center().y), Align2::RIGHT_CENTER, k, FontId::proportional(10.5), glass::dim());
                     x = g.left() - 8.0;
                 }
+            }
+            if sc.error_screen {
+                let g = p.text(Pos2::new(x, rect.center().y), Align2::RIGHT_CENTER, "Fehlerscreen", FontId::proportional(10.5), glass::WARN);
+                x = g.left() - 8.0;
             }
             if Some(sc.id) == studio {
                 p.text(Pos2::new(x, rect.center().y), Align2::RIGHT_CENTER, "Vorschau", FontId::proportional(10.5), glass::OK);

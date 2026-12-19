@@ -408,6 +408,17 @@ pub fn scene_menu(ui: &mut egui::Ui, s: &Arc<Shared>, st: &mut UiState, id: u64)
             }
         }
     });
+    let label = if scene.error_screen { "Nicht mehr als Fehlerscreen verwenden" } else { "Als technischen Fehlerscreen verwenden" };
+    if ui.button(label).on_hover_text("Fällt ein Signal länger als 3 s aus, wird automatisch auf diese Szene geschaltet").clicked() {
+        let mut p = s.project.write();
+        let on = !scene.error_screen;
+        for sc in p.scenes.iter_mut() {
+            sc.error_screen = on && sc.id == id;
+        }
+        drop(p);
+        s.touch();
+        ui.close();
+    }
     ui.menu_button("Übergang für diese Szene", |ui| {
         let list = s.project.read().settings.transitions.clone();
         if ui.radio(scene.transition_override.is_none(), "Standard (aktueller Übergang)").clicked() {

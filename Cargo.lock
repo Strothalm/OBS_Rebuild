@@ -1811,37 +1811,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
-name = "klarsicht"
-version = "0.1.0"
-dependencies = [
- "ab_glyph",
- "base64",
- "chrono",
- "cpal",
- "crossbeam-channel",
- "dirs",
- "eframe",
- "egui",
- "egui_dock",
- "fast_image_resize",
- "fs4",
- "image",
- "jpeg-encoder",
- "memory-stats",
- "nnnoiseless",
- "nokhwa",
- "parking_lot",
- "rfd",
- "rustfft",
- "serde",
- "serde_json",
- "window-vibrancy",
- "windows-capture",
- "windows-sys 0.59.0",
- "zune-jpeg",
-]
-
-[[package]]
 name = "kurbo"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1990,6 +1959,37 @@ checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
 dependencies = [
  "adler2",
  "simd-adler32",
+]
+
+[[package]]
+name = "mlgrt-broadcast"
+version = "4.0.0"
+dependencies = [
+ "ab_glyph",
+ "base64",
+ "chrono",
+ "cpal",
+ "crossbeam-channel",
+ "dirs",
+ "eframe",
+ "egui",
+ "egui_dock",
+ "fast_image_resize",
+ "fs4",
+ "image",
+ "jpeg-encoder",
+ "memory-stats",
+ "nnnoiseless",
+ "nokhwa",
+ "parking_lot",
+ "rfd",
+ "rustfft",
+ "serde",
+ "serde_json",
+ "window-vibrancy",
+ "windows-capture",
+ "windows-sys 0.59.0",
+ "zune-jpeg",
 ]
 
 [[package]]

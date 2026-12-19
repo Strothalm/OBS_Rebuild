@@ -108,7 +108,7 @@ impl Beeper {
                 me.rate = cfg.sample_rate() as f32;
                 let ch = me.channels.max(1);
                 let b = buf.clone();
-                let mut fill = move |out: &mut [f32]| {
+                let fill = move |out: &mut [f32]| {
                     let mut q = b.lock();
                     for fr in out.chunks_mut(ch) {
                         let v = q.pop_front().unwrap_or(0.0);
@@ -238,8 +238,18 @@ fn run(shared: Arc<Shared>) {
         let Some(active) = p.active_scene() else { continue };
         let mut lost: Vec<String> = vec![];
         let mut lost_keys = vec![];
-        for it in active.items.iter().filter(|i| active.item_visible(i) && is_live_kind(&i.kind)) {
-            let slot = slots.get(&it.id).cloned().or_else(|| keep.get(&it.kind.key()).cloned());
+        // Auf dem Fehlerscreen die Signale der vorherigen Szene weiter überwachen.
+        // Nach einem Neustart auf dem Fehlerscreen: die erste normale Szene als Rückkehrziel nehmen.
+        if active.error_screen && shared.error_return.lock().is_none() {
+            if let Some(normal) = p.scenes.iter().find(|s| !s.error_screen && s.items.iter().any(|i| is_live_kind(&i.kind))) {
+                *shared.error_return.lock() = Some(normal.id);
+                *shared.keep_alive.lock() = normal.items.iter().filter(|i| is_live_kind(&i.kind)).map(|i| i.kind.clone()).collect();
+            }
+        }
+        let ret = *shared.error_return.lock();
+        let watched = if active.error_screen { ret.and_then(|id| p.scenes.iter().find(|s| s.id == id)).unwrap_or(active) } else { active };
+        for it in watched.items.iter().filter(|i| watched.item_visible(i) && is_live_kind(&i.kind)) {
+            let slot = if watched.id == active.id { slots.get(&it.id).cloned() } else { None }.or_else(|| keep.get(&it.kind.key()).cloned());
             let Some(slot) = slot else { continue };
             let age = slot.last.lock().map(|t| t.elapsed());
             if age.is_none_or(|a| a > timeout) {
@@ -259,7 +269,7 @@ fn run(shared: Arc<Shared>) {
         // Automatisch auf den Fehlerscreen schalten.
         let error_idx = p.scenes.iter().position(|s| s.error_screen);
         if safety.signal_timeout_sec > 0.0 {
-            if !lost.is_empty() && !active.error_screen {
+            if !lost.is_empty() && !active.error_screen && watched.id == active.id {
                 if let Some(ei) = error_idx {
                     let prev = active.id;
                     *shared.error_return.lock() = Some(prev);
@@ -273,7 +283,9 @@ fn run(shared: Arc<Shared>) {
                     shared.alerts.set("auto-switch", Level::Warn, format!("Signal weg: automatisch auf „{}“ geschaltet", p.scenes[ei].name));
                 }
             } else if active.error_screen && safety.auto_return {
-                if let Some(prev) = *shared.error_return.lock() {
+                // Wert kopieren, damit die Sperre nicht im Block gehalten wird (sonst Deadlock unten).
+                let ret_now = *shared.error_return.lock();
+                if let Some(prev) = ret_now {
                     // Sind alle Signale der vorherigen Szene wieder da?
                     if let Some(ps) = p.scenes.iter().find(|s| s.id == prev) {
                         let all_ok = ps.items.iter().filter(|i| ps.item_visible(i) && is_live_kind(&i.kind)).all(|i| {
@@ -298,6 +310,9 @@ fn run(shared: Arc<Shared>) {
             shared.alerts.clear("no-error-screen");
         }
 
+        if std::env::var("MLGRT_DEBUG").is_ok() {
+            eprintln!("[wächter] aktiv={} beobachtet={} verloren={:?} warnungen={:?}", active.name, watched.name, lost, shared.alerts.snapshot().iter().map(|a| a.text.clone()).collect::<Vec<_>>());
+        }
         // --- Ausgaben, Neuverbinden, Aufteilen
         let (rec_running, rec_err, stream_running, stream_err) = {
             let o = shared.outputs.lock();

@@ -232,7 +232,7 @@ fn share_dialog(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
             close = true;
         } else if let Some(path) = rfd::FileDialog::new()
             .set_file_name(format!("Szenen.{}", crate::exchange::PACKAGE_EXT))
-            .add_filter("Klarsicht-Paket", &[crate::exchange::PACKAGE_EXT])
+            .add_filter("mlgrt-Paket", &[crate::exchange::PACKAGE_EXT])
             .save_file()
         {
             match std::fs::write(&path, serde_json::to_string(&pkg).unwrap_or_default()) {
@@ -275,10 +275,10 @@ fn offer_dialog(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
 }
 
 pub fn import_file(s: &Arc<Shared>, st: &mut UiState) {
-    let Some(path) = rfd::FileDialog::new().add_filter("Klarsicht-Paket", &[crate::exchange::PACKAGE_EXT, "json"]).pick_file() else { return };
+    let Some(path) = rfd::FileDialog::new().add_filter("mlgrt-Paket", &[crate::exchange::PACKAGE_EXT, "json"]).pick_file() else { return };
     let res = std::fs::read_to_string(&path)
         .map_err(|e| e.to_string())
-        .and_then(|t| serde_json::from_str::<crate::exchange::Package>(&t).map_err(|_| "Keine gültige Klarsicht-Paketdatei".to_string()));
+        .and_then(|t| serde_json::from_str::<crate::exchange::Package>(&t).map_err(|_| "Keine gültige mlgrt-Paketdatei".to_string()));
     match res {
         Ok(pkg) => {
             let msg = crate::exchange::import_package(&mut s.project.write(), &pkg);
@@ -290,8 +290,8 @@ pub fn import_file(s: &Arc<Shared>, st: &mut UiState) {
 }
 
 pub fn export_obs(s: &Arc<Shared>, st: &mut UiState) {
-    let Some(path) = rfd::FileDialog::new().set_file_name("Klarsicht.json").add_filter("OBS-Szenensammlung", &["json"]).save_file() else { return };
-    let name = path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Klarsicht".into());
+    let Some(path) = rfd::FileDialog::new().set_file_name("mlgrt-Broadcast.json").add_filter("OBS-Szenensammlung", &["json"]).save_file() else { return };
+    let name = path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "mlgrt-Broadcast".into());
     let (json, lost) = {
         let p = s.project.read();
         (crate::exchange::to_obs(&p, &name), crate::exchange::obs_unsupported(&p))

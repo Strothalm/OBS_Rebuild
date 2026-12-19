@@ -11,11 +11,11 @@ pub fn show_all(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
     let mut close = vec![];
     for (i, pj) in list.iter().enumerate() {
         let title = match pj {
-            Projector::Program => "Klarsicht – Programm".to_string(),
-            Projector::Preview => "Klarsicht – Vorschau".to_string(),
+            Projector::Program => "mlgrt-Broadcast – Programm".to_string(),
+            Projector::Preview => "mlgrt-Broadcast – Vorschau".to_string(),
             Projector::Source(id) => {
                 let name = s.project.read().scenes.iter().flat_map(|sc| sc.items.iter()).find(|it| it.id == *id).map(|it| it.name.clone()).unwrap_or_default();
-                format!("Klarsicht – Quelle „{name}“")
+                format!("mlgrt-Broadcast – Quelle „{name}“")
             }
         };
         let vid = egui::ViewportId::from_hash_of(("projector", i, format!("{pj:?}")));

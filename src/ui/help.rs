@@ -16,7 +16,7 @@ struct Step {
 const STEPS: &[Step] = &[
     Step {
         icon: Icon::Monitor,
-        title: "Willkommen bei Klarsicht",
+        title: "Willkommen bei mlgrt-Broadcast",
         text: "In ein paar Schritten siehst du, wo alles ist. Das dauert etwa eine Minute.\n\nDu kannst die Einführung jederzeit über Hilfe → Einführung wieder öffnen.",
     },
     Step {

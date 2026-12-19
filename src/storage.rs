@@ -4,7 +4,16 @@ use crate::model::Project;
 use std::path::PathBuf;
 
 pub fn dir() -> PathBuf {
-    let d = dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("Klarsicht");
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    let d = base.join("mlgrt-Broadcast");
+    // Einstellungen der Vorgängerversion („Klarsicht“) einmalig übernehmen.
+    let old = base.join(concat!("Klar", "sicht"));
+    if !d.exists() && old.exists() {
+        let _ = std::fs::create_dir_all(&d);
+        for name in ["projekt.json", "layout.json"] {
+            let _ = std::fs::copy(old.join(name), d.join(name));
+        }
+    }
     let _ = std::fs::create_dir_all(&d);
     d
 }

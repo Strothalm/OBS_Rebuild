@@ -1,8 +1,8 @@
 [package]
-name = "klarsicht"
-version = "0.1.0"
+name = "mlgrt-broadcast"
+version = "4.0.0"
 edition = "2021"
-description = "Klarsicht - schlankes Studio zum Aufnehmen und Streamen im Liquid-Glass-Look"
+description = "mlgrt-Broadcast – Studio zum Aufnehmen und Streamen mit Superquelle"
 
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard", "wayland", "x11"] }

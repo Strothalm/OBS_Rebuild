@@ -308,7 +308,7 @@ fn run(shared: Arc<Shared>, net: Arc<Net>, rx: Receiver<Cmd>) {
                         let Some((host_name, my_code)) = &hosting else { continue };
                         let Some(peer) = peers.get_mut(&id) else { continue };
                         if version != VERSION {
-                            let _ = peer.tx.send(enc(&Msg::Reject { reason: "Unterschiedliche Klarsicht-Versionen".into() }));
+                            let _ = peer.tx.send(enc(&Msg::Reject { reason: "Unterschiedliche mlgrt-Broadcast-Versionen".into() }));
                             continue;
                         }
                         if !my_code.is_empty() && *my_code != code {

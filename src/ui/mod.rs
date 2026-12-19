@@ -1,6 +1,7 @@
 //! Hauptfenster: eigene Titelleiste, andockbare Panels, Statusleiste und Dialoge.
 
 mod actions;
+mod broadcast;
 mod dialogs;
 mod filters;
 mod menus;
@@ -35,10 +36,11 @@ pub enum Tab {
     Collab,
     OnAir,
     Transitions,
+    Superquelle,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 11] = [
+    pub const ALL: [Tab; 12] = [
         Tab::Preview,
         Tab::OnAir,
         Tab::Scenes,
@@ -49,6 +51,7 @@ impl Tab {
         Tab::Controls,
         Tab::Collab,
         Tab::Transitions,
+        Tab::Superquelle,
         Tab::Stats,
     ];
     pub fn title(&self) -> &'static str {
@@ -64,6 +67,7 @@ impl Tab {
             Tab::Collab => "Zusammenarbeit",
             Tab::OnAir => "ON AIR",
             Tab::Transitions => "Übergänge",
+            Tab::Superquelle => "Superquelle",
         }
     }
 }
@@ -72,7 +76,7 @@ pub fn default_layout() -> DockState<Tab> {
     let mut d = DockState::new(vec![Tab::Preview, Tab::OnAir]);
     let s = d.main_surface_mut();
     let [main, bottom] = s.split_below(NodeIndex::root(), 0.64, vec![Tab::Mixer, Tab::Effects]);
-    let [_, right] = s.split_right(main, 0.78, vec![Tab::Controls, Tab::Transitions, Tab::Collab, Tab::Stats]);
+    let [_, right] = s.split_right(main, 0.78, vec![Tab::Controls, Tab::Superquelle, Tab::Transitions, Tab::Collab, Tab::Stats]);
     let [_, _] = s.split_below(right, 0.45, vec![Tab::Properties]);
     let [_, left] = s.split_left(bottom, 0.34, vec![Tab::Scenes]);
     let [_, _] = s.split_right(left, 0.5, vec![Tab::Sources]);
@@ -152,6 +156,18 @@ pub struct UiState {
     pub ctx_item: Option<u64>,
     /// Tastenkürzel, die in einem Nebenfenster (ON AIR) gedrückt wurden.
     pub pending_actions: Vec<crate::hotkeys::Action>,
+    pub hide_info: bool,
+    pub alerts_open: bool,
+    pub role_dialog: bool,
+    pub role_pick: Option<crate::model::Role>,
+    pub profile_pick: Option<String>,
+    pub profile_name: String,
+    pub network_help: bool,
+    pub backup_dialog: bool,
+    pub rx_host: String,
+    pub rx_catalog: Option<Vec<crate::feeds::FeedInfo>>,
+    pub rate_probe: Option<(Instant, u64)>,
+    pub net_rate: f64,
     pub net: Arc<crate::net::Net>,
     pub share: Option<dialogs::ShareDialog>,
     pub collab_name: String,
@@ -229,6 +245,10 @@ impl App {
         }
         let rev = shared.rev();
         let initial_hotkeys = shared.project.read().settings.hotkeys.clone();
+        let ask_role = {
+            let p = shared.project.read();
+            (p.settings.ask_role || p.settings.role.is_none()) && std::env::var("KLARSICHT_DEMO").is_err()
+        };
         let hide_tutorial = shared.project.read().settings.hide_tutorial
             || (std::env::var("KLARSICHT_DEMO").is_ok() && std::env::var("KLARSICHT_TUTORIAL").is_err());
         Self {
@@ -281,6 +301,18 @@ impl App {
                 mixer_layout: Default::default(),
                 ctx_item: None,
                 pending_actions: vec![],
+                hide_info: false,
+                alerts_open: false,
+                role_dialog: ask_role,
+                role_pick: None,
+                profile_pick: None,
+                profile_name: String::new(),
+                network_help: false,
+                backup_dialog: false,
+                rx_host: String::new(),
+                rx_catalog: None,
+                rate_probe: None,
+                net_rate: 0.0,
             },
             undo: vec![],
             redo: vec![],
@@ -328,7 +360,7 @@ impl App {
         let lc = Pos2::new(rect.left() + 26.0, rect.center().y);
         p.circle_stroke(lc, 8.0, egui::Stroke::new(2.0, glass::text()));
         p.circle_filled(lc, 3.0, glass::text());
-        p.text(Pos2::new(rect.left() + 44.0, rect.center().y), Align2::LEFT_CENTER, "Klarsicht", FontId::proportional(15.5), glass::text());
+        p.text(Pos2::new(rect.left() + 44.0, rect.center().y), Align2::LEFT_CENTER, "mlgrt-Broadcast", FontId::proportional(15.5), glass::text());
 
         let (rec, live) = {
             let o = self.shared.outputs.lock();
@@ -338,7 +370,7 @@ impl App {
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(8.0, 6.0))), |ui| {
             ui.horizontal_centered(|ui| {
-                ui.add_space(130.0);
+                ui.add_space(170.0);
                 ui.menu_button(egui::RichText::new("Datei").color(glass::dim()), |ui| {
                     if ui.button("Als OBS-Szenensammlung exportieren …").clicked() {
                         dialogs::export_obs(&self.shared, &mut self.st);
@@ -446,7 +478,7 @@ impl App {
                     ui.painter().rect_filled(r, CornerRadius::same(11), glass::with_alpha(glass::OK, 22));
                     glass::rim(ui.painter(), r, 11);
                     ui.painter().galley(r.center() - galley.size() / 2.0, galley, glass::OK);
-                    resp.on_hover_text("Arbeitsspeicher, den Klarsicht gerade belegt");
+                    resp.on_hover_text("Arbeitsspeicher, den mlgrt-Broadcast gerade belegt");
                 });
             });
         });
@@ -490,7 +522,7 @@ impl App {
     fn handle_keys(&mut self, ctx: &egui::Context) {
         use crate::hotkeys::Action as A;
         // Während ein Dialog offen ist, keine Kürzel (die Dialoge behandeln Esc und Enter selbst).
-        if self.st.settings.is_some() || self.st.rename.is_some() || self.st.confirm.is_some() || self.st.tutorial.is_some() {
+        if self.st.settings.is_some() || self.st.rename.is_some() || self.st.confirm.is_some() || self.st.tutorial.is_some() || self.st.role_dialog || self.st.backup_dialog {
             return;
         }
         let typing = ctx.egui_wants_keyboard_input();
@@ -813,6 +845,11 @@ impl eframe::App for App {
         self.shared.outputs.lock().reap();
 
         egui::Panel::top("titlebar").exact_size(44.0).frame(egui::Frame::NONE).show(ui, |ui| self.title_bar(ui));
+        if !self.shared.alerts.list.lock().is_empty() {
+            egui::Panel::top("alerts").frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 8, right: 8, top: 0, bottom: 2 })).show(ui, |ui| {
+                broadcast::alert_bar(ui, &self.shared, &mut self.st)
+            });
+        }
         egui::Panel::bottom("statusbar").exact_size(26.0).frame(egui::Frame::NONE).show(ui, |ui| self.status_bar(ui));
 
         let mut style = egui_dock::Style::from_egui(ui.style());
@@ -841,7 +878,13 @@ impl eframe::App for App {
         dialogs::show(&ctx, &self.shared, &mut self.st);
         settings::show(&ctx, &self.shared, &mut self.st);
         actions::confirm_dialog(&ctx, &self.shared, &mut self.st);
-        help::tutorial(&ctx, &self.shared, &mut self.st);
+        broadcast::backup_dialog(&ctx, &self.shared, &mut self.st);
+        broadcast::network_help(&ctx, &mut self.st);
+        if self.st.role_dialog {
+            broadcast::role_dialog(&ctx, &self.shared, &mut self.st);
+        } else {
+            help::tutorial(&ctx, &self.shared, &mut self.st);
+        }
         help::shortcuts(&ctx, &mut self.st);
 
         // ON AIR in eigenem Fenster (z. B. auf einem zweiten Bildschirm).
@@ -850,7 +893,7 @@ impl eframe::App for App {
             let st = &mut self.st;
             ctx.show_viewport_immediate(
                 egui::ViewportId::from_hash_of("klarsicht-onair"),
-                egui::ViewportBuilder::default().with_title("Klarsicht – ON AIR").with_inner_size([1280.0, 800.0]).with_min_inner_size([800.0, 500.0]),
+                egui::ViewportBuilder::default().with_title("mlgrt-Broadcast – ON AIR").with_inner_size([1280.0, 800.0]).with_min_inner_size([800.0, 500.0]),
                 |ui, _class| {
                     let r = ui.max_rect();
                     glass::background(ui.painter(), r, false, 0.0);

@@ -72,17 +72,17 @@ impl Outputs {
     }
 }
 
-/// Dateiname aus dem Muster der Einstellungen, z. B. „Klarsicht %Y-%m-%d %H-%M-%S“.
+/// Dateiname aus dem Muster der Einstellungen, z. B. „mlgrt-Broadcast %Y-%m-%d %H-%M-%S“.
 /// `%SZENE` wird durch den Namen der laufenden Szene ersetzt.
 pub fn file_name(pattern: &str, scene: &str) -> String {
     use chrono::format::{Item, StrftimeItems};
     let clean = |t: &str| t.chars().map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { '_' } else { c }).collect::<String>();
     let pat = pattern.replace("%SZENE", &clean(scene).replace('%', ""));
     let ok = !pat.trim().is_empty() && StrftimeItems::new(&pat).all(|i| !matches!(i, Item::Error));
-    let pat = if ok { pat } else { "Klarsicht %Y-%m-%d %H-%M-%S".to_string() };
+    let pat = if ok { pat } else { "mlgrt-Broadcast %Y-%m-%d %H-%M-%S".to_string() };
     let name = clean(&chrono::Local::now().format(&pat).to_string());
     let name = name.trim().trim_end_matches('.').to_string();
-    if name.is_empty() { "Klarsicht".into() } else { name }
+    if name.is_empty() { "mlgrt-Broadcast".into() } else { name }
 }
 
 pub fn start_recording(out: &mut Outputs, s: &Settings, scene: &str) -> Result<String, String> {
@@ -884,7 +884,7 @@ mod tests {
         assert!(!file_name("Aufnahme %SZENE", "Spiel: Teil 1/2").contains(':'));
         assert!(file_name("Aufnahme %SZENE", "Pause").starts_with("Aufnahme Pause"));
         // Ungültiges Muster fällt auf den Standard zurück, statt abzustürzen.
-        assert!(file_name("%Q%", "x").starts_with("Klarsicht"));
+        assert!(file_name("%Q%", "x").starts_with("mlgrt-Broadcast"));
         assert!(!file_name("", "x").is_empty());
     }
 

@@ -61,7 +61,7 @@ pub fn toggle_stream(s: &Arc<Shared>, st: &mut UiState) {
     match (running, g.confirm_stream_stop, g.confirm_stream_start) {
         (true, true, _) => ask(st, "Stream beenden?", "Die Zuschauer sehen danach nichts mehr.", "Stream beenden", Pending::StopStream),
         (true, false, _) => run(s, st, Pending::StopStream),
-        (false, _, true) => ask(st, "Stream starten?", "Klarsicht geht jetzt live.", "Live gehen", Pending::StartStream),
+        (false, _, true) => ask(st, "Stream starten?", "mlgrt-Broadcast geht jetzt live.", "Live gehen", Pending::StartStream),
         (false, _, false) => run(s, st, Pending::StartStream),
     }
 }

@@ -1,4 +1,4 @@
-//! Austausch: Export als OBS-Szenensammlung und Klarsicht-Pakete zum Weitergeben.
+//! Austausch: Export als OBS-Szenensammlung und mlgrt-Pakete zum Weitergeben.
 
 use crate::model::{Character, Project, Scene, SourceKind, Track, TrackKind};
 use base64::Engine;
@@ -283,7 +283,7 @@ pub fn to_obs(p: &Project, name: &str) -> Value {
     out
 }
 
-// ---------------------------------------------------------------- Klarsicht-Paket
+// ---------------------------------------------------------------- mlgrt-Paket
 
 pub const PACKAGE_EXT: &str = "klarsicht";
 

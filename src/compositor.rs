@@ -381,7 +381,7 @@ fn run(shared: Arc<Shared>) {
             let sh = shared.clone();
             let dir = record_dir.clone();
             std::thread::spawn(move || {
-                let path = std::path::Path::new(&dir).join(format!("Klarsicht {}.png", crate::output::timestamp()));
+                let path = std::path::Path::new(&dir).join(format!("mlgrt-Broadcast {}.png", crate::output::timestamp()));
                 match image::RgbaImage::from_raw(cw, ch, data).map(|img| img.save(&path)) {
                     Some(Ok(())) => sh.log(format!("Bildschirmfoto: {}", path.display())),
                     _ => sh.log("Bildschirmfoto konnte nicht gespeichert werden"),

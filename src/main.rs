@@ -1,5 +1,5 @@
 #![allow(deprecated)] // egui::Id::new ist als veraltet markiert, aber für feste IDs weiterhin richtig.
-//! Klarsicht – schlankes Studio zum Aufnehmen und Streamen im Liquid-Glass-Look.
+//! mlgrt-Broadcast – schlankes Studio zum Aufnehmen und Streamen im Liquid-Glass-Look.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod audio;
@@ -29,7 +29,7 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Klarsicht")
+            .with_title("mlgrt-Broadcast")
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([980.0, 620.0])
             .with_decorations(false)
@@ -37,5 +37,5 @@ fn main() -> eframe::Result {
             .with_resizable(true),
         ..Default::default()
     };
-    eframe::run_native("Klarsicht", options, Box::new(move |cc| Ok(Box::new(ui::App::new(cc, shared, net)))))
+    eframe::run_native("mlgrt-Broadcast", options, Box::new(move |cc| Ok(Box::new(ui::App::new(cc, shared, net)))))
 }
