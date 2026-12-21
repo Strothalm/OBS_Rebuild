@@ -1130,3 +1130,52 @@ impl Sink for Streamer {
         self.status.clone()
     }
 }
+
+// ---------------------------------------------------------------- Selbsttest im Simulator
+
+/// `MLGRT_SELFTEST=1`: nimmt 6 s auf, streamt 8 s an `MLGRT_SELFTEST_URL` und schreibt das Ergebnis
+/// nach `Documents/selbsttest.txt` (wird vom CI-Skript ausgewertet).
+pub fn selftest(shared: std::sync::Arc<crate::shared::Shared>) {
+    if std::env::var("MLGRT_SELFTEST").is_err() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let mut log = String::new();
+        let out_path = crate::pick::documents_dir().join("selbsttest.txt");
+        std::thread::sleep(Duration::from_secs(8));
+        let settings = shared.project.read().settings.clone();
+        // Aufnahme
+        let r = crate::output::start_recording(&mut shared.outputs.lock(), &settings, "Selbsttest");
+        match r {
+            Ok(path) => {
+                std::thread::sleep(Duration::from_secs(6));
+                crate::output::stop_recording(&mut shared.outputs.lock());
+                std::thread::sleep(Duration::from_secs(4));
+                let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                log.push_str(&format!("AUFNAHME {} {} Bytes {}\n", if len > 20_000 { "OK" } else { "FEHLER" }, len, path));
+            }
+            Err(e) => log.push_str(&format!("AUFNAHME FEHLER {e}\n")),
+        }
+        let _ = std::fs::write(&out_path, &log);
+        // Stream
+        if let Ok(url) = std::env::var("MLGRT_SELFTEST_URL") {
+            let mut s = settings.clone();
+            s.stream_server = url;
+            s.stream_key = String::new();
+            s.extra_streams = String::new();
+            s.out.stream_delay_sec = 0;
+            match crate::output::start_stream(&mut shared.outputs.lock(), &s) {
+                Ok(()) => {
+                    std::thread::sleep(Duration::from_secs(8));
+                    let st = shared.outputs.lock().stream_status.lock().clone();
+                    crate::output::stop_stream(&mut shared.outputs.lock());
+                    log.push_str(&format!("STREAM {} {:.0} kbit/s Fehler={:?}\n", if st.kbps > 50.0 && st.error.is_none() { "OK" } else { "FEHLER" }, st.kbps, st.error));
+                }
+                Err(e) => log.push_str(&format!("STREAM FEHLER {e}\n")),
+            }
+        }
+        log.push_str("FERTIG\n");
+        let _ = std::fs::write(&out_path, &log);
+        log::info!("Selbsttest: {log}");
+    });
+}

@@ -467,7 +467,7 @@ fn run(shared: Arc<Shared>) {
             let recent = dropped - drop_hist.front().map(|x| x.1).unwrap_or(dropped);
             let target = p.settings.fps as f32;
             if recent > (target as u64) {
-                shared.alerts.set("perf", Level::Warn, format!("Laptop ist überlastet: {recent} Bilder in 10 s ausgelassen ({fps:.0} von {target:.0} fps, {render:.0} ms pro Bild). Auflösung, Filter oder Quellen reduzieren."));
+                shared.alerts.set("perf", Level::Warn, format!("{} ist überlastet: {recent} Bilder in 10 s ausgelassen ({fps:.0} von {target:.0} fps, {render:.0} ms pro Bild). Auflösung, Filter oder Quellen reduzieren.", if cfg!(target_os = "ios") { "Das iPad" } else { "Laptop" }));
             } else {
                 shared.alerts.clear("perf");
             }

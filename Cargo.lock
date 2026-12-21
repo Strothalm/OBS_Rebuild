@@ -2115,6 +2115,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_dock",
+ "epaint_default_fonts",
  "fast_image_resize",
  "fs4",
  "if-addrs",

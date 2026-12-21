@@ -15,6 +15,12 @@ const FONT_PATHS: &[&str] = &[
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    // macOS / iPadOS
+    "/System/Library/Fonts/Core/Avenir Next.ttc",
+    "/System/Library/Fonts/Core/HelveticaNeue.ttc",
+    "/System/Library/Fonts/Core/Helvetica.ttc",
+    "/System/Library/Fonts/HelveticaNeue.ttc",
+    "/System/Library/Fonts/Helvetica.ttc",
 ];
 
 static FONTS: LazyLock<Mutex<HashMap<String, Option<FontArc>>>> = LazyLock::new(Default::default);
@@ -35,7 +41,16 @@ pub fn font(path: &str) -> Option<FontArc> {
 }
 
 fn font_default() -> Option<FontArc> {
-    FONT_PATHS.iter().find_map(|p| std::fs::read(p).ok().and_then(|d| FontArc::try_from_vec(d).ok()))
+    FONT_PATHS
+        .iter()
+        .find_map(|p| std::fs::read(p).ok().and_then(|d| FontArc::try_from_vec(d).ok()))
+        .or_else(|| {
+            // Sonst eine installierte Schrift (bevorzugt fett), zuletzt die eingebaute Schrift.
+            let all = list_fonts();
+            let pick = all.iter().find(|(n, _)| n.to_lowercase().contains("bold")).or(all.first());
+            pick.and_then(|(_, p)| std::fs::read(p).ok()).and_then(|d| FontArc::try_from_vec(d).ok())
+        })
+        .or_else(|| FontArc::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT).ok())
 }
 
 /// Installierte Schriften: (Anzeigename, Datei), nach Name sortiert.
@@ -51,6 +66,9 @@ fn scan_fonts() -> Vec<(String, String)> {
         if let Ok(l) = std::env::var("LOCALAPPDATA") {
             stack.push(std::path::Path::new(&l).join("Microsoft\\Windows\\Fonts"));
         }
+    } else if cfg!(any(target_os = "ios", target_os = "macos")) {
+        stack.push("/System/Library/Fonts".into());
+        stack.push("/Library/Fonts".into());
     } else {
         stack.push("/usr/share/fonts".into());
         stack.push("/usr/local/share/fonts".into());
@@ -65,7 +83,7 @@ fn scan_fonts() -> Vec<(String, String)> {
                 continue;
             }
             let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
-            if ext != "ttf" && ext != "otf" {
+            if ext != "ttf" && ext != "otf" && ext != "ttc" {
                 continue;
             }
             let name = std::fs::read(&p)

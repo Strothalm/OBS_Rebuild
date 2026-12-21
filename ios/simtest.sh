@@ -31,6 +31,25 @@ shot() { # $1 Name, $2 Wartezeit, weitere = Umgebungsvariablen
     tail -40 "dist/logs/$name.err"
   fi
 }
+# Selbsttest: Aufnahme (AVAssetWriter) und Stream (VideoToolbox + AAC + RTMP) an ffmpeg auf dem Mac.
+if command -v ffmpeg >/dev/null || brew install ffmpeg >/dev/null 2>&1; then
+  ffmpeg -hide_banner -loglevel error -y -listen 1 -i rtmp://127.0.0.1:1935/live/test -c copy dist/logs/stream-empfangen.flv &
+  FFPID=$!
+  sleep 2
+  xcrun simctl terminate "$DEV" $BID 2>/dev/null
+  SIMCTL_CHILD_MLGRT_SELFTEST=1 SIMCTL_CHILD_MLGRT_SELFTEST_URL=rtmp://127.0.0.1:1935/live xcrun simctl launch "$DEV" $BID
+  sleep 45
+  DATA=$(xcrun simctl get_app_container "$DEV" $BID data)
+  echo "---- Selbsttest ----"; cat "$DATA/Documents/selbsttest.txt"
+  cp "$DATA"/Documents/Aufnahmen/*.mp4 dist/logs/ 2>/dev/null
+  for f in dist/logs/*.mp4 dist/logs/stream-empfangen.flv; do echo "== $f"; ffprobe -hide_banner "$f" 2>&1 | grep -E "Duration|Stream"; done
+  kill $FFPID 2>/dev/null
+  xcrun simctl terminate "$DEV" $BID 2>/dev/null
+  DATA=""
+else
+  echo "ffmpeg nicht installierbar – Selbsttest übersprungen"
+fi
+
 # Erster Start mit Konsole (zeigt Panics direkt im Protokoll).
 ( xcrun simctl launch --console-pty "$DEV" $BID > dist/logs/konsole.txt 2>&1 & sleep 20; kill $! 2>/dev/null ) ; head -80 dist/logs/konsole.txt
 shot 01-ladebildschirm 3

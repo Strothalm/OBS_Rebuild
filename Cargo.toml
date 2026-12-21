@@ -27,6 +27,7 @@ fs4 = "1"
 if-addrs = "0.13"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 ttf-parser = "0.25"
+epaint_default_fonts = "0.38"
 tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
 
 [target.'cfg(not(target_os = "ios"))'.dependencies]

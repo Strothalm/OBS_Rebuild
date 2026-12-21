@@ -304,7 +304,7 @@ pub fn role_dialog(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
     let screen = ctx.content_rect();
     ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("role-dim"))).rect_filled(screen, 0.0, Color32::from_black_alpha(170));
     let mut done: Option<Option<Profile>> = None;
-    super::dialogs::glass_window("Wofür ist dieser Laptop?").order(egui::Order::Foreground).show(ctx, |ui| {
+    super::dialogs::glass_window(if cfg!(target_os = "ios") { "Wofür ist dieses iPad?" } else { "Wofür ist dieser Laptop?" }).order(egui::Order::Foreground).show(ctx, |ui| {
         ui.set_width(760.0);
         ui.label(RichText::new("mlgrt-Broadcast verbindet mehrere Laptops: Eine Superquelle nimmt die Signale an, Empfänger machen daraus ihre eigene Ausgabe (Beamer, Stream …).").color(glass::dim()));
         ui.add_space(10.0);

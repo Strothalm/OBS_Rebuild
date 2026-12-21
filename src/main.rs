@@ -42,6 +42,8 @@ fn main() -> eframe::Result {
     let net = net::spawn(shared.clone());
     feeds::spawn(shared.clone());
     watchdog::spawn(shared.clone());
+    #[cfg(target_os = "ios")]
+    ios_av::selftest(shared.clone());
 
     // Start im kleinen Ladefenster (außer im Vorführmodus für Screenshots).
     let demo = std::env::var("KLARSICHT_DEMO").is_ok();
