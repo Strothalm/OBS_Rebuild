@@ -844,8 +844,13 @@ enum Packet {
     Audio { ms: u32, data: Vec<u8> },
 }
 
-extern "C" fn vt_output(refcon: *mut c_void, _src: *mut c_void, status: i32, _flags: u32, sbuf: *mut c_void) {
+static VT_LOGGED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn vt_output(refcon: *mut c_void, _src: *mut c_void, status: i32, flags: u32, sbuf: *mut c_void) {
     if status != 0 || sbuf.is_null() || refcon.is_null() {
+        if !VT_LOGGED.swap(true, Ordering::Relaxed) {
+            log::warn!("VideoToolbox: Bild nicht kodiert (Status {status}, Flags {flags}, leer={})", sbuf.is_null());
+        }
         return;
     }
     let tx = unsafe { &*(refcon as *const Sender<Packet>) };
@@ -976,7 +981,8 @@ impl Streamer {
             let pcm_fmt = Asbd { sample_rate: 48_000.0, format_id: 0x6c70_636d, format_flags: 1 | 8, bytes_per_packet: 8, frames_per_packet: 1, bytes_per_frame: 8, channels: 2, bits: 32, reserved: 0 };
             let aac_fmt = Asbd { sample_rate: 48_000.0, format_id: 0x6161_6320, format_flags: 2, bytes_per_packet: 0, frames_per_packet: 1024, bytes_per_frame: 0, channels: 2, bits: 0, reserved: 0 };
             let mut conv: *mut c_void = std::ptr::null_mut();
-            AudioConverterNew(&pcm_fmt, &aac_fmt, &mut conv);
+            let arc = AudioConverterNew(&pcm_fmt, &aac_fmt, &mut conv);
+            log::info!("Stream: verbunden mit {} Ziel(en), AAC-Encoder Status {arc}", conns.len());
             if !conv.is_null() {
                 let br: u32 = akbps * 1000;
                 AudioConverterSetProperty(conv, 0x6272_6174, 4, &br as *const u32 as *const c_void); // 'brat'
@@ -990,6 +996,10 @@ impl Streamer {
             let _ = ready_tx.send(Ok(()));
 
             let mut pcm_buf: Vec<f32> = Vec::new();
+            let mut encode_errors = 0;
+            let mut frames_in: u64 = 0;
+            let mut sent_v: u64 = 0;
+            let mut sent_a: u64 = 0;
             let mut aac_frames: u64 = 0;
             let mut out_buf = vec![0u8; 8192];
             let mut have_config = false;
@@ -1025,7 +1035,12 @@ impl Streamer {
                         }
                         CVPixelBufferUnlockBaseAddress(pb, 0);
                         let invalid = CMTime { value: 0, timescale: 0, flags: 0, epoch: 0 };
-                        VTCompressionSessionEncodeFrame(vt, pb, cmtime(ts.as_millis() as i64, 1000), invalid, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut());
+                        let rc = VTCompressionSessionEncodeFrame(vt, pb, cmtime(ts.as_millis() as i64, 1000), invalid, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut());
+                        if rc != 0 && encode_errors < 3 {
+                            log::warn!("VideoToolbox: EncodeFrame Fehler {rc}");
+                            encode_errors += 1;
+                        }
+                        frames_in += 1;
                         CFRelease(pb);
                     }
                     Msg::Audio(pcm) => {
@@ -1076,8 +1091,15 @@ impl Streamer {
                             break 'main;
                         }
                     }
-                    if matches!(p, Packet::Config(..)) {
-                        have_config = true;
+                    match &p {
+                        Packet::Config(..) => {
+                            if !have_config {
+                                log::info!("Stream: H.264-Konfiguration gesendet");
+                            }
+                            have_config = true;
+                        }
+                        Packet::Video { .. } => sent_v += 1,
+                        Packet::Audio { .. } => sent_a += 1,
                     }
                 }
                 if last_rate.elapsed() > Duration::from_secs(1) {
@@ -1086,6 +1108,7 @@ impl Streamer {
                     last_rate = Instant::now();
                 }
             }
+            log::info!("Stream beendet: {frames_in} Bilder an den Encoder, {sent_v} Videopakete, {sent_a} Tonpakete gesendet, Fehler: {failed:?}");
             VTCompressionSessionCompleteFrames(vt, CMTime { value: 0, timescale: 0, flags: 0, epoch: 0 });
             VTCompressionSessionInvalidate(vt);
             CFRelease(vt);
@@ -1099,11 +1122,26 @@ impl Streamer {
             }
             s.running = false;
         });
-        match ready_rx.recv_timeout(Duration::from_secs(25)) {
-            Ok(Ok(())) => Ok(Self { tx: Some(tx), status, w, h, t0: Instant::now() }),
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err("Server antwortet nicht".into()),
+        // Nicht auf die Verbindung warten (die Oberfläche bliebe sonst stehen): Fehler kommen über den Status.
+        {
+            let mut s = status.lock();
+            s.running = true;
+            s.started = Some(Instant::now());
+            s.target = "verbinde …".into();
         }
+        let st2 = status.clone();
+        std::thread::spawn(move || {
+            let err = match ready_rx.recv_timeout(Duration::from_secs(25)) {
+                Ok(Ok(())) => return,
+                Ok(Err(e)) => e,
+                Err(_) => "Server antwortet nicht".into(),
+            };
+            log::warn!("Stream: {err}");
+            let mut s = st2.lock();
+            s.error = Some(err);
+            s.running = false;
+        });
+        Ok(Self { tx: Some(tx), status, w, h, t0: Instant::now() })
     }
 }
 

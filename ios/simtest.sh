@@ -37,8 +37,9 @@ if command -v ffmpeg >/dev/null || brew install ffmpeg >/dev/null 2>&1; then
   FFPID=$!
   sleep 2
   xcrun simctl terminate "$DEV" $BID 2>/dev/null
-  SIMCTL_CHILD_MLGRT_SELFTEST=1 SIMCTL_CHILD_MLGRT_SELFTEST_URL=rtmp://127.0.0.1:19350/live/test xcrun simctl launch "$DEV" $BID
-  sleep 45
+  SIMCTL_CHILD_MLGRT_SELFTEST=1 SIMCTL_CHILD_MLGRT_SELFTEST_URL=rtmp://127.0.0.1:19350/live/test xcrun simctl launch --stdout="$PWD/dist/logs/selbsttest.out" --stderr="$PWD/dist/logs/selbsttest.err" "$DEV" $BID
+  for i in $(seq 1 30); do sleep 3; D=$(xcrun simctl get_app_container "$DEV" $BID data); grep -q FERTIG "$D/Documents/selbsttest.txt" 2>/dev/null && break; done
+  grep -E "Stream|VideoToolbox|Selbsttest" "$D/Library/Application Support/ios.log" | head -20
   DATA=$(xcrun simctl get_app_container "$DEV" $BID data)
   echo "---- Selbsttest ----"; cat "$DATA/Documents/selbsttest.txt"
   cp "$DATA"/Documents/Aufnahmen/*.mp4 dist/logs/ 2>/dev/null
