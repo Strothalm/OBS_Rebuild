@@ -1063,7 +1063,9 @@ impl Streamer {
                             let mut src = AacIn { pcm: pcm_buf.drain(..2048).collect(), given: false };
                             let mut list = AudioBufferList { n: 1, buffers: [AudioBuffer { channels: 2, size: out_buf.len() as u32, data: out_buf.as_mut_ptr() as *mut c_void }] };
                             let mut packets: u32 = 1;
-                            AudioConverterFillComplexBuffer(conv, aac_input, &mut src as *mut AacIn as *mut c_void, &mut packets, &mut list, std::ptr::null_mut());
+                            // AAC hat unterschiedlich große Pakete: der Encoder braucht Platz für ihre Beschreibung.
+                            let mut desc = [0u8; 16];
+                            AudioConverterFillComplexBuffer(conv, aac_input, &mut src as *mut AacIn as *mut c_void, &mut packets, &mut list, desc.as_mut_ptr() as *mut c_void);
                             if packets > 0 && list.buffers[0].size > 0 {
                                 let data = out_buf[..list.buffers[0].size as usize].to_vec();
                                 let ms = (aac_frames * 1024 * 1000 / 48_000) as u32;

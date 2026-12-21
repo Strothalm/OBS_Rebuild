@@ -45,6 +45,12 @@ if command -v ffmpeg >/dev/null || brew install ffmpeg >/dev/null 2>&1; then
   cp "$DATA"/Documents/Aufnahmen/*.mp4 dist/logs/ 2>/dev/null
   for f in dist/logs/*.mp4 dist/logs/stream-empfangen.flv; do echo "== $f"; ffprobe -hide_banner "$f" 2>&1 | grep -E "Duration|Stream"; done
   sleep 3; kill $FFPID 2>/dev/null; echo "== RTMP-Server:"; tail -5 dist/logs/rtmp-server.txt
+  echo "== App-Ausgabe:"; tail -20 dist/logs/selbsttest.err
+  echo "== Absturz:"; cat "$D/Library/Application Support/absturz.txt" 2>/dev/null | head -30
+  for r in $(find ~/Library/Logs/DiagnosticReports -newer /tmp/marker -name "mlgrt*" 2>/dev/null); do
+    echo "== Bericht $r"; python3 -c "import json,sys;t=open(sys.argv[1]).read().split('\n',1)[1];d=json.loads(t);print(d.get('exception'));th=[x for x in d['threads'] if x.get('triggered')][0];[print(f.get('symbol','?'),f.get('imageIndex')) for f in th['frames'][:15]]" "$r" 2>&1 | head -25
+    cp "$r" dist/logs/
+  done
   xcrun simctl terminate "$DEV" $BID 2>/dev/null
   DATA=""
 else
