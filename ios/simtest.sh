@@ -25,7 +25,9 @@ shot() { # $1 Name, $2 Wartezeit, weitere = Umgebungsvariablen
   if ! xcrun simctl spawn "$DEV" launchctl list | grep -q "$BID"; then
     echo "ABSTURZ bei $name"
     DATA=$(xcrun simctl get_app_container "$DEV" $BID data 2>/dev/null)
-    cat "$DATA/Library/Application Support/mlgrt-Broadcast/../absturz.txt" "$DATA/Library/Application Support/absturz.txt" "$DATA/Library/Application Support/startfehler.txt" 2>/dev/null | head -60
+    echo "Datencontainer: $DATA"
+    cat "$DATA/Library/Application Support/absturz.txt" "$DATA/Library/Application Support/startfehler.txt" 2>/dev/null | head -60
+    tail -30 "$DATA/Library/Application Support/ios.log" 2>/dev/null
     tail -40 "dist/logs/$name.err"
   fi
 }
@@ -33,15 +35,21 @@ shot() { # $1 Name, $2 Wartezeit, weitere = Umgebungsvariablen
 ( xcrun simctl launch --console-pty "$DEV" $BID > dist/logs/konsole.txt 2>&1 & sleep 20; kill $! 2>/dev/null ) ; head -80 dist/logs/konsole.txt
 shot 01-ladebildschirm 3
 shot 02-hauptfenster 25
+if [ -n "$DATA" ]; then echo "App läuft nicht – Vorführansichten übersprungen"; SKIP=1; fi
 for v in main add addwin props transform multiview wizard filters capture timer clock; do
+  [ -n "${SKIP:-}" ] && break
   shot "showcase-$v" 14 SIMCTL_CHILD_KLARSICHT_DEMO=1 SIMCTL_CHILD_MLGRT_SHOWCASE=$v
 done
-shot settings 12 SIMCTL_CHILD_KLARSICHT_DEMO=1 SIMCTL_CHILD_MLGRT_SETTINGS=video
+[ -z "${SKIP:-}" ] && shot settings 12 SIMCTL_CHILD_KLARSICHT_DEMO=1 SIMCTL_CHILD_MLGRT_SETTINGS=video
 xcrun simctl ui "$DEV" appearance dark || true
 xcrun simctl spawn "$DEV" log show --last 15m --predicate 'process == "mlgrt-broadcast" OR eventMessage CONTAINS[c] "mlgrt"' --style compact > dist/logs/system.log 2>/dev/null || true
 find ~/Library/Logs/DiagnosticReports -newer /tmp/marker -type f -exec cp {} dist/logs/ \; 2>/dev/null || true
 DATA=$(xcrun simctl get_app_container "$DEV" $BID data 2>/dev/null)
-[ -n "$DATA" ] && cp -R "$DATA/Library/Application Support" dist/logs/app-support 2>/dev/null
-[ -n "$DATA" ] && cp -R "$DATA/Documents" dist/logs/documents 2>/dev/null
+echo "Datencontainer: $DATA"
+if [ -n "$DATA" ]; then
+  mkdir -p dist/logs/app-support dist/logs/documents
+  cp -R "$DATA/Library/Application Support/." dist/logs/app-support/ || true
+  cp -R "$DATA/Documents/." dist/logs/documents/ || true
+fi
 ls dist/logs
 ls dist/shots

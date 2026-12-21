@@ -32,6 +32,7 @@ fn main() -> eframe::Result {
             let _ = std::fs::write(pick::app_support_dir().join("absturz.txt"), msg);
         }));
         ios_av::setup_audio_session();
+        ios_av::install_logger();
     }
     let project = storage::load_project();
     let shared = shared::Shared::new(project);
@@ -51,7 +52,7 @@ fn main() -> eframe::Result {
             .with_inner_size(size)
             .with_min_inner_size(min)
             .with_decorations(false)
-            .with_transparent(true)
+            .with_transparent(!cfg!(target_os = "ios"))
             .with_resizable(true),
         ..Default::default()
     };

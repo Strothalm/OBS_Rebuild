@@ -178,6 +178,40 @@ fn os_major() -> u32 {
     }
 }
 
+// ---------------------------------------------------------------- Protokoll
+
+/// Meldungen von eframe/wgpu/winit in `Library/Application Support/mlgrt-Broadcast/ios.log` und auf stderr.
+struct FileLog(parking_lot::Mutex<Option<std::fs::File>>);
+
+impl log::Log for FileLog {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::Level::Info || m.target().starts_with("mlgrt")
+    }
+    fn log(&self, r: &log::Record) {
+        if !self.enabled(r.metadata()) {
+            return;
+        }
+        let line = format!("[{}] {}: {}\n", r.level(), r.target(), r.args());
+        eprint!("{line}");
+        if let Some(f) = self.0.lock().as_mut() {
+            use std::io::Write;
+            let _ = f.write_all(line.as_bytes());
+            let _ = f.flush();
+        }
+    }
+    fn flush(&self) {}
+}
+
+pub fn install_logger() {
+    let path = crate::pick::app_support_dir().join("ios.log");
+    let f = std::fs::File::create(path).ok();
+    let logger: &'static FileLog = Box::leak(Box::new(FileLog(parking_lot::Mutex::new(f))));
+    if log::set_logger(logger).is_ok() {
+        log::set_max_level(log::LevelFilter::Info);
+    }
+    log::info!("mlgrt-Broadcast {} startet (iPadOS {})", env!("CARGO_PKG_VERSION"), os_major());
+}
+
 // ---------------------------------------------------------------- Audio-Sitzung
 
 /// Wiedergabe und Aufnahme gleichzeitig, auch mit Kopfhörern/Bluetooth, ohne andere Apps zu stoppen.
