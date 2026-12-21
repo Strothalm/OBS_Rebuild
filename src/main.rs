@@ -56,6 +56,22 @@ fn main() -> eframe::Result {
             .with_resizable(true),
         ..Default::default()
     };
+    // iPad (und Simulator): nur die Grafik-Grenzwerte anfordern, die das Gerät wirklich hat.
+    #[cfg(target_os = "ios")]
+    let options = {
+        use eframe::egui_wgpu::{WgpuSetup, WgpuSetupCreateNew};
+        let mut o = options;
+        let mut setup = WgpuSetupCreateNew::without_display_handle();
+        setup.device_descriptor = std::sync::Arc::new(|adapter| {
+            let have = adapter.limits();
+            // Die eigenen Grenzwerte des Adapters sind immer erlaubt.
+            let mut want = have.clone();
+            want.max_texture_dimension_2d = have.max_texture_dimension_2d.min(8192);
+            eframe::wgpu::DeviceDescriptor { label: Some("mlgrt wgpu"), required_limits: want, ..Default::default() }
+        });
+        o.wgpu_options.wgpu_setup = WgpuSetup::CreateNew(setup);
+        o
+    };
     let r = eframe::run_native("mlgrt-Broadcast", options, Box::new(move |cc| Ok(Box::new(ui::App::new(cc, shared, net)))));
     if let Err(e) = &r {
         eprintln!("Start fehlgeschlagen: {e}");
