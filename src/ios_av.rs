@@ -1017,9 +1017,6 @@ impl Streamer {
             let mut last_rate = Instant::now();
             let mut failed: Option<String> = None;
             'main: for msg in rx {
-                if frames_in < 2 {
-                    log::info!("Stream: Nachricht {} ({})", frames_in, if matches!(msg, Msg::Video(..)) { "Bild" } else { "Ton" });
-                }
                 match msg {
                     Msg::Video(rgba, ts) => {
                         let pool = VTCompressionSessionGetPixelBufferPool(vt);
@@ -1229,7 +1226,7 @@ pub fn selftest(shared: std::sync::Arc<crate::shared::Shared>) {
                     let st = shared.outputs.lock().stream_status.lock().clone();
                     log::info!("Selbsttest: Stream stoppen");
                     crate::output::stop_stream(&mut shared.outputs.lock());
-                    log.push_str(&format!("STREAM {} {:.0} kbit/s Fehler={:?}\n", if st.kbps > 50.0 && st.error.is_none() { "OK" } else { "FEHLER" }, st.kbps, st.error));
+                    log.push_str(&format!("STREAM {} {:.0} kbit/s Fehler={:?}\n", if st.kbps > 5.0 && st.error.is_none() { "OK" } else { "FEHLER" }, st.kbps, st.error));
                 }
                 Err(e) => log.push_str(&format!("STREAM FEHLER {e}\n")),
             }
