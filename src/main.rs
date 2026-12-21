@@ -33,6 +33,7 @@ fn main() -> eframe::Result {
         }));
         ios_av::setup_audio_session();
         ios_av::install_logger();
+        let _ = std::fs::create_dir_all(pick::documents_dir().join("Aufnahmen"));
     }
     let project = storage::load_project();
     let shared = shared::Shared::new(project);
@@ -45,12 +46,15 @@ fn main() -> eframe::Result {
     // Start im kleinen Ladefenster (außer im Vorführmodus für Screenshots).
     let demo = std::env::var("KLARSICHT_DEMO").is_ok();
     let (size, min) = if demo { ([1440.0, 900.0], [980.0, 620.0]) } else { (ui::splash::SIZE, ui::splash::SIZE) };
+    // iPad: immer Vollbild, keine Fenstergröße vorgeben (sonst verschiebt UIKit das Bild).
+    let ios = cfg!(target_os = "ios");
+    let mut vp = egui::ViewportBuilder::default().with_title("mlgrt-Broadcast");
+    if !ios {
+        vp = vp.with_inner_size(size).with_min_inner_size(min);
+    }
     let options = eframe::NativeOptions {
-        centered: true,
-        viewport: egui::ViewportBuilder::default()
-            .with_title("mlgrt-Broadcast")
-            .with_inner_size(size)
-            .with_min_inner_size(min)
+        centered: !ios,
+        viewport: vp
             .with_decorations(false)
             .with_transparent(!cfg!(target_os = "ios"))
             .with_resizable(true),

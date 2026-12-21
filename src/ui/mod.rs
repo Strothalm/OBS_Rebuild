@@ -522,10 +522,10 @@ impl App {
         let ctx = ui.ctx().clone();
         // Ziehen und Doppelklick auf freie Flächen bewegen bzw. maximieren das Fenster.
         let bg = ui.interact(rect, ui.scope_id().with("titlebar"), Sense::click_and_drag());
-        if bg.drag_started() {
+        if bg.drag_started() && !cfg!(target_os = "ios") {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
-        if bg.double_clicked() {
+        if bg.double_clicked() && !cfg!(target_os = "ios") {
             let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
         }
@@ -690,10 +690,13 @@ impl App {
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    window_button(ui, icons::Icon::Close, glass::REC, || ctx.send_viewport_cmd(egui::ViewportCommand::Close));
-                    let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                    window_button(ui, if max { icons::Icon::Restore } else { icons::Icon::Maximize }, glass::accent(), || ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max)));
-                    window_button(ui, icons::Icon::Minimize, glass::accent(), || ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)));
+                    // Auf dem iPad gibt es keine Fensterknöpfe (Apps laufen im Vollbild).
+                    if !cfg!(target_os = "ios") {
+                        window_button(ui, icons::Icon::Close, glass::REC, || ctx.send_viewport_cmd(egui::ViewportCommand::Close));
+                        let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                        window_button(ui, if max { icons::Icon::Restore } else { icons::Icon::Maximize }, glass::accent(), || ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max)));
+                        window_button(ui, icons::Icon::Minimize, glass::accent(), || ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)));
+                    }
                     ui.add_space(10.0);
                     let mb = memory_stats::memory_stats().map(|m| m.physical_mem as f64 / 1_048_576.0).unwrap_or(0.0);
                     let txt = format!("RAM {mb:.0} MB");
@@ -1103,11 +1106,13 @@ impl eframe::App for App {
                     self.shared.log(format!("Start: {line}"));
                 }
                 self.splash = None;
-                let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(Vec2::new(1920.0, 1080.0));
-                let size = Vec2::new(1440.0f32.min(monitor.x * 0.92), 900.0f32.min(monitor.y * 0.9));
-                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(980.0, 620.0).min(size)));
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
-                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(((monitor - size) / 2.0).to_pos2()));
+                if !cfg!(target_os = "ios") {
+                    let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(Vec2::new(1920.0, 1080.0));
+                    let size = Vec2::new(1440.0f32.min(monitor.x * 0.92), 900.0f32.min(monitor.y * 0.9));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(980.0, 620.0).min(size)));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(((monitor - size) / 2.0).to_pos2()));
+                }
             }
             return;
         }
@@ -1238,7 +1243,9 @@ impl eframe::App for App {
         }
         self.st.on_air_visible = false;
         self.track_history();
-        self.resize_edges(&ctx);
+        if !cfg!(target_os = "ios") {
+            self.resize_edges(&ctx);
+        }
 
         // Kurze Meldungen unten in der Mitte.
         if let Some(t) = &self.st.toast {

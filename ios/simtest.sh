@@ -22,7 +22,7 @@ shot() { # $1 Name, $2 Wartezeit, weitere = Umgebungsvariablen
   env "$@" SIMCTL_CHILD_MLGRT_DEBUG=1 xcrun simctl launch --stdout="$PWD/dist/logs/$name.out" --stderr="$PWD/dist/logs/$name.err" "$DEV" $BID
   sleep "$wait"
   xcrun simctl io "$DEV" screenshot "dist/shots/$name.png"
-  if ! xcrun simctl spawn "$DEV" launchctl list | grep -q "$BID"; then
+  if ! pgrep -x mlgrt-broadcast >/dev/null; then
     echo "ABSTURZ bei $name"
     DATA=$(xcrun simctl get_app_container "$DEV" $BID data 2>/dev/null)
     echo "Datencontainer: $DATA"
@@ -40,7 +40,12 @@ for v in main add addwin props transform multiview wizard filters capture timer 
   [ -n "${SKIP:-}" ] && break
   shot "showcase-$v" 14 SIMCTL_CHILD_KLARSICHT_DEMO=1 SIMCTL_CHILD_MLGRT_SHOWCASE=$v
 done
-[ -z "${SKIP:-}" ] && shot settings 12 SIMCTL_CHILD_KLARSICHT_DEMO=1 SIMCTL_CHILD_MLGRT_SETTINGS=video
+[ -z "${SKIP:-}" ] && shot settings 12
+# Querformat (über die Simulator-App, wenn sie sich steuern lässt).
+open -a Simulator; sleep 8
+osascript -e 'tell application "Simulator" to activate' -e 'tell application "System Events" to key code 123 using command down' && sleep 3 || echo "Drehen nicht möglich"
+[ -z "${SKIP:-}" ] && shot quer-hauptfenster 20 SIMCTL_CHILD_KLARSICHT_DEMO=1
+[ -z "${SKIP:-}" ] && shot quer-showcase-main 14 SIMCTL_CHILD_KLARSICHT_DEMO=1 SIMCTL_CHILD_MLGRT_SHOWCASE=main SIMCTL_CHILD_KLARSICHT_DEMO=1 SIMCTL_CHILD_MLGRT_SETTINGS=video
 xcrun simctl ui "$DEV" appearance dark || true
 xcrun simctl spawn "$DEV" log show --last 15m --predicate 'process == "mlgrt-broadcast" OR eventMessage CONTAINS[c] "mlgrt"' --style compact > dist/logs/system.log 2>/dev/null || true
 find ~/Library/Logs/DiagnosticReports -newer /tmp/marker -type f -exec cp {} dist/logs/ \; 2>/dev/null || true
