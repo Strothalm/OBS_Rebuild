@@ -949,7 +949,16 @@ impl Streamer {
             let (ptx, prx) = bounded::<Packet>(600);
             let ptx_box = Box::into_raw(Box::new(ptx.clone()));
             let mut vt: *mut c_void = std::ptr::null_mut();
-            if VTCompressionSessionCreate(std::ptr::null(), w as i32, h as i32, 0x6176_6331, std::ptr::null(), std::ptr::null(), std::ptr::null(), vt_output, ptx_box as *mut c_void, &mut vt) != 0 || vt.is_null() {
+            // Eingangspuffer: BGRA mit IOSurface (so kann der Hardware-Encoder sie direkt lesen).
+            let iosurf: Retained<AnyObject> = msg_send![class!(NSDictionary), dictionary];
+            let src_attrs = dict(&[
+                ("kCVPixelBufferPixelFormatTypeKey", &*num_u32(BGRA)),
+                ("kCVPixelBufferWidthKey", &*num_u32(w)),
+                ("kCVPixelBufferHeightKey", &*num_u32(h)),
+                ("kCVPixelBufferIOSurfacePropertiesKey", &*iosurf),
+            ]);
+            let src_ptr = &*src_attrs as *const AnyObject as *const c_void;
+            if VTCompressionSessionCreate(std::ptr::null(), w as i32, h as i32, 0x6176_6331, std::ptr::null(), src_ptr, std::ptr::null(), vt_output, ptx_box as *mut c_void, &mut vt) != 0 || vt.is_null() {
                 let _ = ready_tx.send(Err("Video-Encoder lässt sich nicht starten".into()));
                 return;
             }
@@ -1013,7 +1022,7 @@ impl Streamer {
                         let pool = VTCompressionSessionGetPixelBufferPool(vt);
                         let mut pb: *mut c_void = std::ptr::null_mut();
                         if pool.is_null() || CVPixelBufferPoolCreatePixelBuffer(std::ptr::null(), pool, &mut pb) != 0 {
-                            CVPixelBufferCreate(std::ptr::null(), w as usize, h as usize, BGRA, std::ptr::null(), &mut pb);
+                            CVPixelBufferCreate(std::ptr::null(), w as usize, h as usize, BGRA, src_ptr, &mut pb);
                         }
                         if pb.is_null() {
                             continue;
@@ -1021,16 +1030,18 @@ impl Streamer {
                         CVPixelBufferLockBaseAddress(pb, 0);
                         let base = CVPixelBufferGetBaseAddress(pb);
                         let stride = CVPixelBufferGetBytesPerRow(pb);
-                        let dst = std::slice::from_raw_parts_mut(base, stride * h as usize);
                         let wu = w as usize;
-                        for y in 0..h as usize {
-                            let s = &rgba[y * wu * 4..(y + 1) * wu * 4];
-                            let d = &mut dst[y * stride..y * stride + wu * 4];
-                            for (d, s) in d.chunks_exact_mut(4).zip(s.chunks_exact(4)) {
-                                d[0] = s[2];
-                                d[1] = s[1];
-                                d[2] = s[0];
-                                d[3] = 255;
+                        if !base.is_null() && stride >= wu * 4 && rgba.len() >= wu * h as usize * 4 {
+                            let dst = std::slice::from_raw_parts_mut(base, stride * h as usize);
+                            for y in 0..h as usize {
+                                let s = &rgba[y * wu * 4..(y + 1) * wu * 4];
+                                let d = &mut dst[y * stride..y * stride + wu * 4];
+                                for (d, s) in d.chunks_exact_mut(4).zip(s.chunks_exact(4)) {
+                                    d[0] = s[2];
+                                    d[1] = s[1];
+                                    d[2] = s[0];
+                                    d[3] = 255;
+                                }
                             }
                         }
                         CVPixelBufferUnlockBaseAddress(pb, 0);

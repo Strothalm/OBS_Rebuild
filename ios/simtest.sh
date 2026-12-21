@@ -51,6 +51,8 @@ else
   echo "ffmpeg nicht installierbar – Selbsttest übersprungen"
 fi
 
+[ -n "${NUR_SELBSTTEST:-}" ] && { echo "Nur Selbsttest"; exit 0; }
+
 # Erster Start mit Konsole (zeigt Panics direkt im Protokoll).
 ( xcrun simctl launch --console-pty "$DEV" $BID > dist/logs/konsole.txt 2>&1 & sleep 20; kill $! 2>/dev/null ) ; head -80 dist/logs/konsole.txt
 shot 01-ladebildschirm 3

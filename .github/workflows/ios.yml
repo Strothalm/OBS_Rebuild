@@ -28,6 +28,8 @@ jobs:
         run: ios/build.sh
       - name: Im iPad-Simulator starten und Screenshots machen
         run: ios/simtest.sh
+        env:
+          NUR_SELBSTTEST: ${{ contains(github.event.head_commit.message, '[nur-selbsttest]') && '1' || '' }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
