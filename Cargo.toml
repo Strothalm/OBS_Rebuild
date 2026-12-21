@@ -1,11 +1,11 @@
 [package]
 name = "mlgrt-broadcast"
-version = "6.2.0"
+version = "6.3.0"
 edition = "2021"
 description = "mlgrt-Broadcast – Studio zum Aufnehmen und Streamen mit Superquelle"
 
 [dependencies]
-eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard", "wayland", "x11"] }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts"] }
 egui = "0.38"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -15,7 +15,6 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 cpal = "0.18"
 crossbeam-channel = "0.5"
 parking_lot = "0.12"
-rfd = "0.15"
 dirs = "6"
 egui_dock = { version = "0.23", features = ["serde"] }
 nnnoiseless = { version = "0.5", default-features = false }
@@ -29,6 +28,16 @@ if-addrs = "0.13"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 ttf-parser = "0.25"
 tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
+
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard", "wayland", "x11"] }
+rfd = "0.15"
+
+# iPadOS: Metal über wgpu, Kamera/Aufnahme über AVFoundation.
+[target.'cfg(target_os = "ios")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts"] }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSError", "NSURL", "NSDictionary", "NSValue", "NSObject"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = ["Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Threading", "Win32_Foundation", "Win32_Security"] }

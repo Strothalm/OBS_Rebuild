@@ -1,0 +1,38 @@
+name: iPadOS
+on:
+  push:
+    branches: [main]
+    paths: ["src/**", "ios/**", "Cargo.*", ".github/workflows/ios.yml"]
+  workflow_dispatch:
+
+jobs:
+  ipados:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust für iOS
+        run: |
+          rustup update stable
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ios-${{ hashFiles('Cargo.lock') }}
+      - name: Tests (macOS)
+        run: cargo test --release 2>&1 | tail -25
+      - name: Bauen (Gerät + Simulator)
+        run: ios/build.sh
+      - name: Im iPad-Simulator starten und Screenshots machen
+        run: ios/simtest.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mlgrt-Broadcast-ipados
+          path: |
+            dist/mlgrt-Broadcast.ipa
+            dist/shots/
+            dist/logs/

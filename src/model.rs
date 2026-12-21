@@ -1632,8 +1632,11 @@ impl Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        let record_dir = dirs::video_dir()
-            .or_else(dirs::home_dir)
+        #[cfg(target_os = "ios")]
+        let record_dir = Some(crate::pick::documents_dir().join("Aufnahmen"));
+        #[cfg(not(target_os = "ios"))]
+        let record_dir = dirs::video_dir().or_else(dirs::home_dir);
+        let record_dir = record_dir
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
         Self {

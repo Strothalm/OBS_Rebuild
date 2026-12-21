@@ -11,6 +11,7 @@ mod hotkeys;
 mod model;
 mod net;
 mod output;
+mod pick;
 mod shared;
 mod sources;
 mod storage;

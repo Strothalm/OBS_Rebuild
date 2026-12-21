@@ -195,7 +195,7 @@ pub fn show(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
                             ui.label("Bild");
                             ui.horizontal(|ui| {
                                 if ui.button("Wählen …").clicked() {
-                                    if let Some(f) = rfd::FileDialog::new().add_filter("Bilder", crate::sources::slideshow::IMAGE_EXT).pick_file() {
+                                    if let Some(f) = crate::pick::FileDialog::new().add_filter("Bilder", crate::sources::slideshow::IMAGE_EXT).pick_file() {
                                         *path = f.to_string_lossy().to_string();
                                     }
                                 }
@@ -215,7 +215,7 @@ pub fn show(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
                             ui.label("Datei");
                             ui.horizontal(|ui| {
                                 if ui.button("Wählen …").clicked() {
-                                    if let Some(f) = rfd::FileDialog::new().add_filter("LUT", &["cube", "png"]).pick_file() {
+                                    if let Some(f) = crate::pick::FileDialog::new().add_filter("LUT", &["cube", "png"]).pick_file() {
                                         *path = f.to_string_lossy().to_string();
                                     }
                                 }

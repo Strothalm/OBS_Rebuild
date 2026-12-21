@@ -158,7 +158,7 @@ pub fn remux_dialog(s: &Arc<Shared>, st: &mut UiState) {
         st.toast("ffmpeg fehlt (für das Remuxen nötig)", true);
         return;
     };
-    let Some(files) = rfd::FileDialog::new().set_directory(&set.record_dir).add_filter("Aufnahmen", &["mkv", "flv", "ts", "mov", "m4v"]).pick_files() else { return };
+    let Some(files) = crate::pick::FileDialog::new().set_directory(&set.record_dir).add_filter("Aufnahmen", &["mkv", "flv", "ts", "mov", "m4v"]).pick_files() else { return };
     let log = s.clone();
     st.toast(format!("Remuxen von {} Datei(en) gestartet …", files.len()), false);
     std::thread::spawn(move || {

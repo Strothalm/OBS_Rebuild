@@ -482,7 +482,7 @@ fn output_page(ui: &mut Ui, set: &mut Settings, us: &mut SettingsUi) {
         row(ui, "Aufnahmepfad", |ui| {
             ui.add(egui::TextEdit::singleline(&mut set.record_dir).desired_width(330.0));
             if ui.button("Durchsuchen").clicked() {
-                if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                if let Some(d) = crate::pick::FileDialog::new().pick_folder() {
                     set.record_dir = d.to_string_lossy().to_string();
                 }
             }
@@ -687,7 +687,7 @@ fn advanced(ui: &mut Ui, set: &mut Settings) {
         row(ui, "Pfad zu ffmpeg", |ui| {
             ui.add(egui::TextEdit::singleline(&mut set.ffmpeg_path).hint_text("automatisch suchen").desired_width(330.0));
             if ui.button("Durchsuchen").clicked() {
-                if let Some(f) = rfd::FileDialog::new().pick_file() {
+                if let Some(f) = crate::pick::FileDialog::new().pick_file() {
                     set.ffmpeg_path = f.to_string_lossy().to_string();
                 }
             }

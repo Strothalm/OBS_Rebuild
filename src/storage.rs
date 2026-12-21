@@ -4,6 +4,9 @@ use crate::model::Project;
 use std::path::PathBuf;
 
 pub fn dir() -> PathBuf {
+    #[cfg(target_os = "ios")]
+    let base = crate::pick::app_support_dir();
+    #[cfg(not(target_os = "ios"))]
     let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
     let d = base.join("mlgrt-Broadcast");
     // Einstellungen der Vorgängerversion („Klarsicht“) einmalig übernehmen.

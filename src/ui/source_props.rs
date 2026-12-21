@@ -65,7 +65,7 @@ fn file_list(ui: &mut Ui, id: &str, files: &mut Vec<String>, exts: &[(&str, &[&s
     }
     ui.horizontal(|ui| {
         if ui.button("+ Dateien …").clicked() {
-            let mut d = rfd::FileDialog::new();
+            let mut d = crate::pick::FileDialog::new();
             for (name, e) in exts {
                 d = d.add_filter(*name, e);
             }
@@ -75,7 +75,7 @@ fn file_list(ui: &mut Ui, id: &str, files: &mut Vec<String>, exts: &[(&str, &[&s
             }
         }
         if ui.button("+ Ordner …").clicked() {
-            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+            if let Some(dir) = crate::pick::FileDialog::new().pick_folder() {
                 files.push(dir.to_string_lossy().to_string());
                 changed = true;
             }
@@ -250,7 +250,7 @@ pub fn kind_properties(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState, kind: &mu
                     let mut on = !ext.from_file.is_empty();
                     if glass::toggle(ui, &mut on).changed() {
                         if on {
-                            if let Some(f) = rfd::FileDialog::new().add_filter("Text", &["txt", "log", "csv"]).pick_file() {
+                            if let Some(f) = crate::pick::FileDialog::new().add_filter("Text", &["txt", "log", "csv"]).pick_file() {
                                 ext.from_file = f.to_string_lossy().to_string();
                             }
                         } else {
@@ -288,7 +288,7 @@ pub fn kind_properties(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState, kind: &mu
         SourceKind::Image { path } => {
             ui.label(RichText::new(path.as_str()).size(11.0).color(glass::dim()));
             if ui.button("Anderes Bild …").clicked() {
-                if let Some(f) = rfd::FileDialog::new().add_filter("Bilder", crate::sources::slideshow::IMAGE_EXT).pick_file() {
+                if let Some(f) = crate::pick::FileDialog::new().add_filter("Bilder", crate::sources::slideshow::IMAGE_EXT).pick_file() {
                     *path = f.to_string_lossy().to_string();
                     refit = true;
                 }
@@ -601,7 +601,7 @@ pub fn kind_properties(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState, kind: &mu
                 ui.end_row();
                 ui.label("Lokale Datei");
                 if ui.button("HTML-Datei wählen …").clicked() {
-                    if let Some(f) = rfd::FileDialog::new().add_filter("Webseite", &["html", "htm"]).pick_file() {
+                    if let Some(f) = crate::pick::FileDialog::new().add_filter("Webseite", &["html", "htm"]).pick_file() {
                         b.url = f.to_string_lossy().to_string();
                     }
                 }

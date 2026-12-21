@@ -1830,7 +1830,7 @@ fn transitions(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                 ui.label("Video");
                 ui.horizontal(|ui| {
                     if ui.button("Wählen …").clicked() {
-                        if let Some(f) = rfd::FileDialog::new().add_filter("Video", &["webm", "mov", "mp4", "mkv", "avi", "gif"]).pick_file() {
+                        if let Some(f) = crate::pick::FileDialog::new().add_filter("Video", &["webm", "mov", "mp4", "mkv", "avi", "gif"]).pick_file() {
                             t.stinger = f.to_string_lossy().to_string();
                             // Dauer = Länge des Videos; Schnittpunkt zunächst in der Mitte.
                             if let Some(d) = crate::sources::media::duration_of(&t.stinger) {
@@ -1857,7 +1857,7 @@ fn transitions(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
                 if t.luma == crate::model::LumaPattern::Image {
                     ui.label("Bild");
                     if ui.button(if t.luma_image.is_empty() { "Graustufenbild wählen …".to_string() } else { std::path::Path::new(&t.luma_image).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default() }).clicked() {
-                        if let Some(f) = rfd::FileDialog::new().add_filter("Bilder", crate::sources::slideshow::IMAGE_EXT).pick_file() {
+                        if let Some(f) = crate::pick::FileDialog::new().add_filter("Bilder", crate::sources::slideshow::IMAGE_EXT).pick_file() {
                             t.luma_image = f.to_string_lossy().to_string();
                         }
                     }

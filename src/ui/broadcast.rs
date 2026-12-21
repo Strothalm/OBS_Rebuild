@@ -246,7 +246,7 @@ pub fn export_profile(s: &Arc<Shared>, st: &mut UiState, name: &str, include_key
         settings,
         open_projector: st.projectors.contains(&Projector::Program),
     };
-    let Some(path) = rfd::FileDialog::new().set_file_name(format!("{name}.{PROFILE_EXT}")).add_filter("mlgrt-Profil", &[PROFILE_EXT]).save_file() else { return };
+    let Some(path) = crate::pick::FileDialog::new().set_file_name(format!("{name}.{PROFILE_EXT}")).add_filter("mlgrt-Profil", &[PROFILE_EXT]).save_file() else { return };
     match std::fs::write(&path, serde_json::to_string_pretty(&pr).unwrap_or_default()) {
         Ok(()) => st.toast(format!("Profil exportiert: {}", path.display()), false),
         Err(e) => st.toast(format!("Export fehlgeschlagen: {e}"), true),
@@ -276,7 +276,7 @@ pub fn save_profile_local(s: &Arc<Shared>, st: &mut UiState, name: &str) {
 }
 
 pub fn import_profile(st: &mut UiState) -> Option<Profile> {
-    let path = rfd::FileDialog::new().add_filter("mlgrt-Profil", &[PROFILE_EXT, "json"]).pick_file()?;
+    let path = crate::pick::FileDialog::new().add_filter("mlgrt-Profil", &[PROFILE_EXT, "json"]).pick_file()?;
     match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str::<Profile>(&t).map_err(|_| "Keine gültige Profildatei".to_string())) {
         Ok(p) => {
             // In die eigene Liste übernehmen.

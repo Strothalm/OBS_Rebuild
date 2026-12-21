@@ -1081,6 +1081,10 @@ fn load_system_font(ctx: &egui::Context) {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        crate::pick::raw_input(raw);
+    }
+
     fn clear_color(&self, _v: &egui::Visuals) -> [f32; 4] {
         if self.st.translucent {
             [0.0, 0.0, 0.0, 0.0]
@@ -1258,12 +1262,25 @@ impl eframe::App for App {
         if self.st.demo {
             panels::demo_signals(&self.shared);
         }
+        crate::pick::ui(&ctx);
         self.save(false);
         // Neue Vorschau-Bilder lösen von selbst ein Neuzeichnen aus; sonst gelegentlich für Pegel.
         ctx.request_repaint_after(Duration::from_millis(50));
     }
 
+    #[cfg(not(target_os = "ios"))]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shutdown();
+    }
+
+    #[cfg(target_os = "ios")]
+    fn on_exit(&mut self) {
+        self.shutdown();
+    }
+}
+
+impl App {
+    fn shutdown(&mut self) {
         output::stop_recording(&mut self.shared.outputs.lock());
         output::stop_stream(&mut self.shared.outputs.lock());
         self.layout_dirty_at = Some(Instant::now());
