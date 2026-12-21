@@ -64,6 +64,10 @@ impl Ctl {
     }
 }
 
+#[cfg(target_os = "ios")]
+#[path = "../ios_media.rs"]
+mod ios_media;
+
 static CTLS: LazyLock<Mutex<HashMap<u64, Arc<Ctl>>>> = LazyLock::new(Default::default);
 static AUDIO: LazyLock<Mutex<HashMap<u64, Arc<AudioBuf>>>> = LazyLock::new(Default::default);
 static ACTIVE: LazyLock<RwLock<HashSet<u64>>> = LazyLock::new(Default::default);
@@ -439,6 +443,9 @@ fn run(cfg: MediaCfg, slot: Arc<SourceSlot>, stop: Arc<AtomicBool>) {
             std::thread::sleep(Duration::from_millis(40));
             continue;
         }
+        #[cfg(target_os = "ios")]
+        let ffmpeg = PathBuf::new();
+        #[cfg(not(target_os = "ios"))]
         let Some(ffmpeg) = FFMPEG.read().clone() else {
             slot.set_status("ffmpeg fehlt: ffmpeg.exe neben die App legen (siehe README)");
             std::thread::sleep(Duration::from_secs(2));
@@ -457,7 +464,14 @@ fn run(cfg: MediaCfg, slot: Arc<SourceSlot>, stop: Arc<AtomicBool>) {
             continue;
         }
         let extra: Vec<String> = cfg.input_args.split_whitespace().map(String::from).collect();
-        let probe = match probe(&ffmpeg, &input, &extra) {
+        #[cfg(target_os = "ios")]
+        let probe_res = {
+            let _ = (&ffmpeg, &extra);
+            ios_media::probe(&input)
+        };
+        #[cfg(not(target_os = "ios"))]
+        let probe_res = probe(&ffmpeg, &input, &extra);
+        let probe = match probe_res {
             Ok(p) => p,
             Err(e) => {
                 slot.set_status(format!("{title}: {e}"));
@@ -486,6 +500,9 @@ fn run(cfg: MediaCfg, slot: Arc<SourceSlot>, stop: Arc<AtomicBool>) {
             // Reine Audiodatei: kein Bild zeigen.
             clear(&slot);
         }
+        #[cfg(target_os = "ios")]
+        let end = ios_media::play(&cfg, &input, &probe, start_at, single && cfg.looping, &slot, &ctl, &abuf, &stop);
+        #[cfg(not(target_os = "ios"))]
         let end = play(&cfg, &ffmpeg, &input, &probe, start_at, single && cfg.looping, &slot, &ctl, &abuf, &stop);
         if let End::Hidden(t) = end {
             abuf.open.store(false, Ordering::Relaxed);

@@ -8,10 +8,13 @@ mod compositor;
 mod exchange;
 mod feeds;
 mod hotkeys;
+#[cfg(target_os = "ios")]
+mod ios_av;
 mod model;
 mod net;
 mod output;
 mod pick;
+mod rtmp;
 mod shared;
 mod sources;
 mod storage;
@@ -20,6 +23,8 @@ mod vfx;
 mod watchdog;
 
 fn main() -> eframe::Result {
+    #[cfg(target_os = "ios")]
+    ios_av::setup_audio_session();
     let project = storage::load_project();
     let shared = shared::Shared::new(project);
     compositor::spawn(shared.clone());

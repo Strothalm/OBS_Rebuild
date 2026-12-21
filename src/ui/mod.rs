@@ -1263,6 +1263,24 @@ impl eframe::App for App {
             panels::demo_signals(&self.shared);
         }
         crate::pick::ui(&ctx);
+        // iPad: Dateiwahl aus einem Menü heraus fertigstellen.
+        if crate::pick::stale("paket") {
+            dialogs::import_file(&self.shared, &mut self.st);
+        }
+        if crate::pick::stale("remux") {
+            collections::remux_dialog(&self.shared, &mut self.st);
+        }
+        if crate::pick::stale("profil") {
+            if let Some(pr) = broadcast::import_profile(&mut self.st, "profil") {
+                broadcast::apply_profile(&self.shared, &mut self.st, &pr, true);
+            }
+        }
+        if crate::pick::stale("profil_start") {
+            if let Some(pr) = broadcast::import_profile(&mut self.st, "profil_start") {
+                self.st.role_pick = Some(pr.role);
+                self.st.toast(format!("Profil „{}“ importiert", pr.name), false);
+            }
+        }
         self.save(false);
         // Neue Vorschau-Bilder lösen von selbst ein Neuzeichnen aus; sonst gelegentlich für Pegel.
         ctx.request_repaint_after(Duration::from_millis(50));

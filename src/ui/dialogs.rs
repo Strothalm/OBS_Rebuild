@@ -635,7 +635,7 @@ fn offer_dialog(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
 }
 
 pub fn import_file(s: &Arc<Shared>, st: &mut UiState) {
-    let Some(path) = crate::pick::FileDialog::new().add_filter("mlgrt-Paket", &[crate::exchange::PACKAGE_EXT, "json"]).pick_file() else { return };
+    let Some(path) = crate::pick::FileDialog::new().key("paket").add_filter("mlgrt-Paket", &[crate::exchange::PACKAGE_EXT, "json"]).pick_file() else { return };
     let res = std::fs::read_to_string(&path)
         .map_err(|e| e.to_string())
         .and_then(|t| serde_json::from_str::<crate::exchange::Package>(&t).map_err(|_| "Keine gültige mlgrt-Paketdatei".to_string()));

@@ -3,6 +3,8 @@
 //! Unter Wayland funktioniert x11grab nur für X-Programme – für Bildschirmaufnahme eine
 //! „Xorg“-Sitzung wählen (Anmeldebildschirm, Zahnrad).
 
+#![cfg_attr(target_os = "ios", allow(unreachable_code, dead_code, unused_imports))]
+
 use super::camera::run_ffmpeg_capture;
 use super::Choice;
 use crate::model::{BrowserCfg, GameCfg, SourceKind};
@@ -86,6 +88,12 @@ fn wayland_note() -> &'static str {
 }
 
 pub fn start_monitor(index: usize, cursor: bool, slot: Arc<SourceSlot>) -> Option<Stop> {
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (index, cursor);
+        slot.set_status("Auf dem iPad nicht möglich: iPadOS erlaubt keine Aufnahme anderer Apps. Bild per Superquelle oder Capture-Stick holen.");
+        return None;
+    }
     let mons = monitors();
     let Some(m) = mons.get(index.saturating_sub(1)).or(mons.first()).cloned() else {
         slot.set_status(format!("Kein Bildschirm gefunden (xrandr installieren){}", wayland_note()));
@@ -156,6 +164,12 @@ pub fn list_windows() -> Vec<Choice> {
 }
 
 pub fn start_window(title: String, process: String, cursor: bool, slot: Arc<SourceSlot>) -> Option<Stop> {
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (title, process, cursor);
+        slot.set_status("Auf dem iPad nicht möglich: Fenster anderer Apps sind gesperrt.");
+        return None;
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let s2 = stop.clone();
     std::thread::spawn(move || {
@@ -224,6 +238,12 @@ pub fn start_game(cfg: GameCfg, slot: Arc<SourceSlot>) -> Option<Stop> {
 
 /// Kameras und Capture-Sticks: /dev/videoN mit Namen aus /sys.
 pub fn list_webcams() -> Vec<Choice> {
+    #[cfg(target_os = "ios")]
+    return crate::ios_av::list_cameras()
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| Choice { label: c.name.clone(), kind: SourceKind::Webcam { index: i as u32, name: c.name, res: None, fps: 0 } })
+        .collect();
     let mut v = vec![];
     let Ok(rd) = std::fs::read_dir("/sys/class/video4linux") else { return v };
     let mut devs: Vec<u32> = rd.flatten().filter_map(|e| e.file_name().to_string_lossy().strip_prefix("video").and_then(|n| n.parse().ok())).collect();
@@ -241,6 +261,8 @@ pub fn list_webcams() -> Vec<Choice> {
 }
 
 pub fn start_webcam(index: u32, name: String, res: Option<(u32, u32)>, fps: u32, slot: Arc<SourceSlot>) -> Option<Stop> {
+    #[cfg(target_os = "ios")]
+    return crate::ios_av::start_camera(index, name, res, fps, slot);
     // Gerät per Name wiederfinden (Nummern ändern sich beim Umstecken).
     let dev = list_webcams()
         .into_iter()
@@ -272,6 +294,8 @@ pub fn start_webcam(index: u32, name: String, res: Option<(u32, u32)>, fps: u32,
 }
 
 pub fn webcam_formats(index: u32) -> Vec<(u32, u32, u32)> {
+    #[cfg(target_os = "ios")]
+    return crate::ios_av::formats(index);
     let Some(ff) = super::media::ffmpeg_path() else { return vec![] };
     let o = Command::new(ff).args(["-hide_banner", "-f", "v4l2", "-list_formats", "all", "-i", &format!("/dev/video{index}")]).stdin(Stdio::null()).output();
     let text = o.map(|o| String::from_utf8_lossy(&o.stderr).to_string()).unwrap_or_default();

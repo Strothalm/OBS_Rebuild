@@ -56,7 +56,14 @@ impl Splash {
                     found(format!("{mons} Bildschirm(e)"));
                 }
                 step(3, "ffmpeg wird gesucht …");
+                #[cfg(target_os = "ios")]
+                let ff: Option<std::path::PathBuf> = {
+                    found("iPad: Hardware-Encoder (H.264/HEVC, AAC) + eigener RTMP-Sender".into());
+                    None
+                };
+                #[cfg(not(target_os = "ios"))]
                 let ff = crate::output::find_ffmpeg(&settings);
+                #[cfg(not(target_os = "ios"))]
                 found(if ff.is_some() { "ffmpeg gefunden".into() } else { "ffmpeg fehlt (für Streams nötig)".into() });
                 step(4, "Encoder werden geprüft …");
                 if ff.is_some() {

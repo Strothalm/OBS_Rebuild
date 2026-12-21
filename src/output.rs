@@ -263,6 +263,13 @@ pub fn start_recording(out: &mut Outputs, s: &Settings, scene: &str) -> Result<S
         // Der Windows-Encoder kann nur eine Tonspur: bei mehreren Spuren ffmpeg nehmen.
         #[cfg(windows)]
         Encoder::MediaFoundation if !multi => Box::new(win_rec::WinRecorder::start(s, unique("mp4"), status.clone())?),
+        // iPad: immer der eingebaute Hardware-Encoder (H.264/HEVC + AAC, MP4).
+        #[cfg(target_os = "ios")]
+        _ => {
+            let _ = multi;
+            Box::new(crate::ios_av::Recorder::start(s, unique("mp4"), status.clone())?)
+        }
+        #[cfg(not(target_os = "ios"))]
         _ => {
             let path = unique(s.out.rec_format.ext());
             Box::new(FfmpegSink::start(s, Target::File(path), status.clone(), Profile::recording(s))?)
@@ -289,9 +296,12 @@ pub fn start_stream(out: &mut Outputs, s: &Settings) -> Result<(), String> {
         return Err("Kein Stream-Ziel eingetragen (Einstellungen → Stream)".into());
     }
     let status: StatusRef = Arc::new(Mutex::new(SinkStatus::default()));
-    let sink = FfmpegSink::start(s, Target::Stream(targets), status.clone(), Profile::stream(s))?;
+    #[cfg(target_os = "ios")]
+    let sink: Box<dyn Sink> = Box::new(crate::ios_av::Streamer::start(s, targets, status.clone())?);
+    #[cfg(not(target_os = "ios"))]
+    let sink: Box<dyn Sink> = Box::new(FfmpegSink::start(s, Target::Stream(targets), status.clone(), Profile::stream(s))?);
     out.stream_status = status;
-    out.stream = Some(Box::new(sink));
+    out.stream = Some(sink);
     Ok(())
 }
 

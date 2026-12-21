@@ -26,6 +26,10 @@ impl FileDialog {
     pub fn set_directory(self, d: impl AsRef<std::path::Path>) -> Self {
         Self(self.0.set_directory(d))
     }
+    /// Fester Name für die Anfrage (nur iPad, siehe `stale`).
+    pub fn key(self, _k: &'static str) -> Self {
+        self
+    }
     pub fn pick_file(self) -> Option<PathBuf> {
         self.0.pick_file()
     }
@@ -45,6 +49,10 @@ impl FileDialog {
 pub fn ui(_ctx: &egui::Context) {}
 #[cfg(not(target_os = "ios"))]
 pub fn raw_input(_raw: &mut egui::RawInput) {}
+#[cfg(not(target_os = "ios"))]
+pub fn stale(_k: &str) -> bool {
+    false
+}
 
 // ---------------------------------------------------------------- iPadOS
 
@@ -95,7 +103,8 @@ mod ios {
     pub struct State {
         pub open: Option<Request>,
         /// Fertiges Ergebnis je Aufrufstelle.
-        pub done: Vec<(String, Vec<PathBuf>)>,
+        pub done: Vec<(String, Vec<PathBuf>, u64)>,
+        pub frame: u64,
         /// Tipp-Wiederholung: Position und Phase (0 = runter, 1 = hoch).
         pub replay: Option<(egui::Pos2, u8)>,
         pub last_pos: Option<egui::Pos2>,
@@ -115,12 +124,13 @@ pub struct FileDialog {
     title: String,
     file_name: Option<String>,
     dir: Option<PathBuf>,
+    key: Option<&'static str>,
 }
 
 #[cfg(target_os = "ios")]
 impl FileDialog {
     pub fn new() -> Self {
-        Self { exts: Vec::new(), title: String::new(), file_name: None, dir: None }
+        Self { exts: Vec::new(), title: String::new(), file_name: None, dir: None, key: None }
     }
     pub fn add_filter(mut self, name: impl Into<String>, ext: &[impl ToString]) -> Self {
         if self.title.is_empty() {
@@ -137,13 +147,17 @@ impl FileDialog {
         self.dir = Some(d.as_ref().to_path_buf());
         self
     }
+    pub fn key(mut self, k: &'static str) -> Self {
+        self.key = Some(k);
+        self
+    }
 
     #[track_caller]
     fn ask(self, mode: ios::Mode) -> Option<Vec<PathBuf>> {
         let loc = std::panic::Location::caller();
-        let key = format!("{}:{}:{}", loc.file(), loc.line(), loc.column());
+        let key = self.key.map(|k| k.to_string()).unwrap_or_else(|| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()));
         ios::with(|s| {
-            if let Some(i) = s.done.iter().position(|(k, _)| *k == key) {
+            if let Some(i) = s.done.iter().position(|(k, _, _)| *k == key) {
                 return Some(s.done.remove(i).1);
             }
             let dir = self.dir.filter(|d| d.starts_with(documents_dir())).unwrap_or_else(documents_dir);
@@ -153,7 +167,8 @@ impl FileDialog {
                 exts: self.exts,
                 title: if self.title.is_empty() { "Datei".into() } else { self.title },
                 dir,
-                pos: s.last_pos,
+                // Feste Namen kommen aus Menüs: dort nicht erneut tippen, die App holt das Ergebnis selbst ab.
+                pos: if self.key.is_some() { None } else { s.last_pos },
                 selected: Vec::new(),
             });
             None
@@ -191,6 +206,13 @@ impl FileDialog {
         }
         Some(path)
     }
+}
+
+/// Liegt für diese Anfrage ein Ergebnis bereit, das der wiederholte Tipp nicht abgeholt hat
+/// (der Knopf saß in einem inzwischen geschlossenen Menü)? Dann ruft die App die Funktion selbst auf.
+#[cfg(target_os = "ios")]
+pub fn stale(k: &str) -> bool {
+    ios::with(|s| s.done.iter().any(|(key, _, at)| key == k && s.frame >= at + 4))
 }
 
 /// Merkt die letzte Tipp-Position und spielt nach einer Wahl den Tipp erneut ab.
@@ -241,6 +263,10 @@ fn list(dir: &std::path::Path, exts: &[String], folders_only: bool) -> Vec<(Path
 pub fn ui(ctx: &egui::Context) {
     let mut g = ios::STATE.lock();
     let s = g.get_or_insert_with(ios::State::default);
+    s.frame += 1;
+    // Nicht abgeholte Ergebnisse (z. B. Menü schon zu) nach einer Weile verwerfen.
+    let f = s.frame;
+    s.done.retain(|(_, _, at)| f - at < 180);
     let Some(req) = s.open.as_mut() else { return };
     let root = documents_dir();
     let mut finish: Option<Vec<PathBuf>> = None;
@@ -330,8 +356,8 @@ pub fn ui(ctx: &egui::Context) {
         s.open = None;
     } else if let Some(paths) = finish {
         let req = s.open.take().unwrap();
-        s.done.retain(|(k, _)| *k != req.key);
-        s.done.push((req.key, paths));
+        s.done.retain(|(k, _, _)| *k != req.key);
+        s.done.push((req.key, paths, s.frame));
         if let Some(p) = req.pos {
             s.replay = Some((p, 0));
         }

@@ -275,8 +275,8 @@ pub fn save_profile_local(s: &Arc<Shared>, st: &mut UiState, name: &str) {
     }
 }
 
-pub fn import_profile(st: &mut UiState) -> Option<Profile> {
-    let path = crate::pick::FileDialog::new().add_filter("mlgrt-Profil", &[PROFILE_EXT, "json"]).pick_file()?;
+pub fn import_profile(st: &mut UiState, key: &'static str) -> Option<Profile> {
+    let path = crate::pick::FileDialog::new().key(key).add_filter("mlgrt-Profil", &[PROFILE_EXT, "json"]).pick_file()?;
     match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str::<Profile>(&t).map_err(|_| "Keine gültige Profildatei".to_string())) {
         Ok(p) => {
             // In die eigene Liste übernehmen.
@@ -358,7 +358,7 @@ pub fn role_dialog(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
                 }
             }
             if ui.button("Profil importieren …").clicked() {
-                if let Some(pr) = import_profile(st) {
+                if let Some(pr) = import_profile(st, "profil_start") {
                     st.role_pick = Some(pr.role);
                     st.toast(format!("Profil „{}“ importiert", pr.name), false);
                 }
@@ -499,7 +499,7 @@ pub fn panel(ui: &mut egui::Ui, s: &Arc<Shared>, st: &mut UiState) {
                 ui.close();
             }
             if ui.button("Profil importieren und laden …").clicked() {
-                if let Some(pr) = import_profile(st) {
+                if let Some(pr) = import_profile(st, "profil") {
                     apply_profile(s, st, &pr, true);
                 }
                 ui.close();

@@ -1811,6 +1811,9 @@ impl Project {
         if cfg!(windows) {
             let mon = p.new_item("Bildschirm 1".into(), SourceKind::Monitor { index: 1, cursor: true });
             scene.items.push(mon);
+        } else if cfg!(target_os = "ios") {
+            let cam = p.new_item("Kamera".into(), SourceKind::Webcam { index: 0, name: String::new(), res: None, fps: 0 });
+            scene.items.push(cam);
         } else {
             let tp = p.new_item("Testbild".into(), SourceKind::TestPattern);
             scene.items.push(tp);
@@ -1837,6 +1840,9 @@ impl Project {
             fx: Fx::default(),
             ..Track::blank()
         });
+        if cfg!(target_os = "ios") {
+            return p; // iPadOS gibt den Ton anderer Apps nicht heraus.
+        }
         let id = p.new_id();
         p.tracks.push(Track {
             id,
