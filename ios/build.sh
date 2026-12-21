@@ -15,9 +15,9 @@ bundle() { # $1 = target, $2 = Plattformname, $3 = Ziel-.app
   cp ios/icons/*.png "$app/"
   printf 'APPL????' > "$app/PkgInfo"
 }
-for t in aarch64-apple-ios aarch64-apple-ios-sim; do
-  cargo build --release --target $t
-done
+cargo build --release --target aarch64-apple-ios
+# Simulator-Build mit Symbolen (für Stack-Mitschnitte im Test).
+CARGO_PROFILE_RELEASE_STRIP=none cargo build --release --target aarch64-apple-ios-sim
 bundle aarch64-apple-ios iPhoneOS dist/device/Payload/mlgrt-Broadcast.app
 bundle aarch64-apple-ios-sim iPhoneSimulator dist/sim/mlgrt-Broadcast.app
 # Simulator-Builds brauchen eine (Ad-hoc-)Signatur, Geräte-Builds werden beim Installieren signiert.

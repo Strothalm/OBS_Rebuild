@@ -1017,6 +1017,9 @@ impl Streamer {
             let mut last_rate = Instant::now();
             let mut failed: Option<String> = None;
             'main: for msg in rx {
+                if frames_in < 2 {
+                    log::info!("Stream: Nachricht {} ({})", frames_in, if matches!(msg, Msg::Video(..)) { "Bild" } else { "Ton" });
+                }
                 match msg {
                     Msg::Video(rgba, ts) => {
                         let pool = VTCompressionSessionGetPixelBufferPool(vt);
@@ -1196,6 +1199,7 @@ pub fn selftest(shared: std::sync::Arc<crate::shared::Shared>) {
         std::thread::sleep(Duration::from_secs(8));
         let settings = shared.project.read().settings.clone();
         // Aufnahme
+        log::info!("Selbsttest: Aufnahme startet");
         let r = crate::output::start_recording(&mut shared.outputs.lock(), &settings, "Selbsttest");
         match r {
             Ok(path) => {
@@ -1215,10 +1219,15 @@ pub fn selftest(shared: std::sync::Arc<crate::shared::Shared>) {
             s.stream_key = String::new();
             s.extra_streams = String::new();
             s.out.stream_delay_sec = 0;
-            match crate::output::start_stream(&mut shared.outputs.lock(), &s) {
+            log::info!("Selbsttest: Stream startet");
+            let started = crate::output::start_stream(&mut shared.outputs.lock(), &s);
+            log::info!("Selbsttest: Stream gestartet: {:?}", started.as_ref().err());
+            match started {
                 Ok(()) => {
                     std::thread::sleep(Duration::from_secs(8));
+                    log::info!("Selbsttest: Status abfragen");
                     let st = shared.outputs.lock().stream_status.lock().clone();
+                    log::info!("Selbsttest: Stream stoppen");
                     crate::output::stop_stream(&mut shared.outputs.lock());
                     log.push_str(&format!("STREAM {} {:.0} kbit/s Fehler={:?}\n", if st.kbps > 50.0 && st.error.is_none() { "OK" } else { "FEHLER" }, st.kbps, st.error));
                 }
