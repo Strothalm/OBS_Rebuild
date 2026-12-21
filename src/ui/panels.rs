@@ -1044,6 +1044,10 @@ fn mixer(ui: &mut Ui, s: &Arc<Shared>, st: &mut UiState) {
         if glass::button(ui, &st.tex, "+ Mikrofon", None, false, 0.0).clicked() {
             add_track(s, crate::model::TrackKind::Input { device: None }, "Mikrofon");
         }
+        // iPadOS gibt den Ton anderer Apps nicht heraus: dort nur Mikrofone.
+        if cfg!(target_os = "ios") {
+            return;
+        }
         if glass::button(ui, &st.tex, "+ Desktop-Audio", None, false, 0.0).clicked() {
             add_track(s, crate::model::TrackKind::Desktop { device: None }, "Desktop-Audio");
         }

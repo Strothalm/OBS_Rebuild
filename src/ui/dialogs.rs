@@ -121,10 +121,17 @@ impl AddKind {
     }
 }
 
+impl AddKind {
+    /// Gibt es diese Quelle auf diesem System? (iPadOS sperrt fremde Apps, deren Ton und Browser.)
+    pub fn available(self) -> bool {
+        !(cfg!(target_os = "ios") && matches!(self, AddKind::AppAudio | AddKind::AudioOut | AddKind::Browser | AddKind::Window | AddKind::Monitor | AddKind::Game))
+    }
+}
+
 /// Einträge für das Menü „Quelle hinzufügen“.
 pub fn add_menu(ui: &mut egui::Ui, st: &mut UiState) {
     ui.set_min_width(250.0);
-    for (label, kind) in ADD_KINDS {
+    for (label, kind) in ADD_KINDS.iter().filter(|k| k.1.available()) {
         if glass::menu_item(ui, Some(kind.icon()), label).clicked() {
             st.add_dialog = Some(AddDialog::new(*kind));
             ui.close();
@@ -255,7 +262,7 @@ fn add_dialog(ctx: &egui::Context, s: &Arc<Shared>, st: &mut UiState) {
                         if pick_row(ui, None, "Kürzlich erstellt", d.kind.is_none()).clicked() {
                             d.select(None);
                         }
-                        for (label, kind) in ADD_KINDS {
+                        for (label, kind) in ADD_KINDS.iter().filter(|k| k.1.available()) {
                             if pick_row(ui, Some(kind.icon()), label, d.kind == Some(*kind)).clicked() {
                                 d.select(Some(*kind));
                             }
