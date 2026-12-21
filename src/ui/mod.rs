@@ -1049,6 +1049,10 @@ fn window_button(ui: &mut egui::Ui, icon: icons::Icon, hover: Color32, on_click:
     }
 }
 
+fn log_font_choice(main: &[String], fallback: &[String]) {
+    eprintln!("Schriften: Haupt {:?}, Ersatz {:?}", main.first(), fallback);
+}
+
 fn load_system_font(ctx: &egui::Context) {
     let main = [
         "C:\\Windows\\Fonts\\SegUIVar.ttf",
@@ -1062,6 +1066,27 @@ fn load_system_font(ctx: &egui::Context) {
         "C:\\Windows\\Fonts\\arial.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     ];
+    let mut main: Vec<String> = main.iter().map(|s| s.to_string()).collect();
+    let mut fallback: Vec<String> = fallback.iter().map(|s| s.to_string()).collect();
+    // iPadOS/macOS: Systemschriften liegen je nach Version in Unterordnern – nach Dateinamen suchen.
+    if cfg!(any(target_os = "ios", target_os = "macos")) {
+        let mut found: std::collections::HashMap<String, String> = Default::default();
+        let mut stack = vec![(std::path::PathBuf::from("/System/Library/Fonts"), 0)];
+        while let Some((d, depth)) = stack.pop() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() && depth < 3 {
+                    stack.push((p, depth + 1));
+                } else if let Some(n) = p.file_name().map(|n| n.to_string_lossy().to_string()) {
+                    found.entry(n).or_insert_with(|| p.to_string_lossy().to_string());
+                }
+            }
+        }
+        let take = |names: &[&str]| names.iter().filter_map(|n| found.get(*n).cloned()).collect::<Vec<_>>();
+        main = take(&["SFUI.ttf", "SFNS.ttf", "SFUIText-Regular.ttf", "HelveticaNeue.ttc", "Helvetica.ttc"]);
+        fallback = take(&["Apple Symbols.ttf", "AppleSymbols.ttf", "Menlo.ttc", "ArialHB.ttc", "Arial Unicode.ttf"]);
+        log_font_choice(&main, &fallback);
+    }
     let mut fonts = egui::FontDefinitions::default();
     if let Some(data) = main.iter().find_map(|p| std::fs::read(p).ok()) {
         fonts.font_data.insert("system".into(), Arc::new(egui::FontData::from_owned(data)));

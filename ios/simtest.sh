@@ -33,17 +33,17 @@ shot() { # $1 Name, $2 Wartezeit, weitere = Umgebungsvariablen
 }
 # Selbsttest: Aufnahme (AVAssetWriter) und Stream (VideoToolbox + AAC + RTMP) an ffmpeg auf dem Mac.
 if command -v ffmpeg >/dev/null || brew install ffmpeg >/dev/null 2>&1; then
-  ffmpeg -hide_banner -loglevel error -y -listen 1 -i rtmp://127.0.0.1:1935/live/test -c copy dist/logs/stream-empfangen.flv &
+  ffmpeg -hide_banner -loglevel warning -y -listen 1 -timeout 120 -i rtmp://127.0.0.1:19350/live/test -c copy dist/logs/stream-empfangen.flv 2> dist/logs/rtmp-server.txt &
   FFPID=$!
   sleep 2
   xcrun simctl terminate "$DEV" $BID 2>/dev/null
-  SIMCTL_CHILD_MLGRT_SELFTEST=1 SIMCTL_CHILD_MLGRT_SELFTEST_URL=rtmp://127.0.0.1:1935/live xcrun simctl launch "$DEV" $BID
+  SIMCTL_CHILD_MLGRT_SELFTEST=1 SIMCTL_CHILD_MLGRT_SELFTEST_URL=rtmp://127.0.0.1:19350/live/test xcrun simctl launch "$DEV" $BID
   sleep 45
   DATA=$(xcrun simctl get_app_container "$DEV" $BID data)
   echo "---- Selbsttest ----"; cat "$DATA/Documents/selbsttest.txt"
   cp "$DATA"/Documents/Aufnahmen/*.mp4 dist/logs/ 2>/dev/null
   for f in dist/logs/*.mp4 dist/logs/stream-empfangen.flv; do echo "== $f"; ffprobe -hide_banner "$f" 2>&1 | grep -E "Duration|Stream"; done
-  kill $FFPID 2>/dev/null
+  sleep 3; kill $FFPID 2>/dev/null; echo "== RTMP-Server:"; tail -5 dist/logs/rtmp-server.txt
   xcrun simctl terminate "$DEV" $BID 2>/dev/null
   DATA=""
 else

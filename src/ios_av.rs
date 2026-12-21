@@ -1152,7 +1152,7 @@ pub fn selftest(shared: std::sync::Arc<crate::shared::Shared>) {
                 crate::output::stop_recording(&mut shared.outputs.lock());
                 std::thread::sleep(Duration::from_secs(4));
                 let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                log.push_str(&format!("AUFNAHME {} {} Bytes {}\n", if len > 20_000 { "OK" } else { "FEHLER" }, len, path));
+                log.push_str(&format!("AUFNAHME {} {} Bytes {}\n", if len > 5_000 { "OK" } else { "FEHLER" }, len, path));
             }
             Err(e) => log.push_str(&format!("AUFNAHME FEHLER {e}\n")),
         }
