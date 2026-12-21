@@ -24,7 +24,15 @@ mod watchdog;
 
 fn main() -> eframe::Result {
     #[cfg(target_os = "ios")]
-    ios_av::setup_audio_session();
+    {
+        // Abstürze in eine Datei schreiben (auf dem iPad gibt es keine Konsole).
+        std::panic::set_hook(Box::new(|info| {
+            let msg = format!("{info}\n{}\n", std::backtrace::Backtrace::force_capture());
+            eprintln!("{msg}");
+            let _ = std::fs::write(pick::app_support_dir().join("absturz.txt"), msg);
+        }));
+        ios_av::setup_audio_session();
+    }
     let project = storage::load_project();
     let shared = shared::Shared::new(project);
     compositor::spawn(shared.clone());
@@ -47,5 +55,11 @@ fn main() -> eframe::Result {
             .with_resizable(true),
         ..Default::default()
     };
-    eframe::run_native("mlgrt-Broadcast", options, Box::new(move |cc| Ok(Box::new(ui::App::new(cc, shared, net)))))
+    let r = eframe::run_native("mlgrt-Broadcast", options, Box::new(move |cc| Ok(Box::new(ui::App::new(cc, shared, net)))));
+    if let Err(e) = &r {
+        eprintln!("Start fehlgeschlagen: {e}");
+        #[cfg(target_os = "ios")]
+        let _ = std::fs::write(pick::app_support_dir().join("startfehler.txt"), format!("{e:?}"));
+    }
+    r
 }
